@@ -907,6 +907,7 @@
     <h2>Copy items to&hellip;</h2>
     <div class="hint" id="prCopyItemsSummary"></div>
     <div id="prCopyItemsList" style="max-height:50vh;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:4px;margin:8px 0;"></div>
+    <label style="display:flex;align-items:center;gap:8px;font-size:14px;margin:6px 0;cursor:pointer;"><input type="checkbox" id="prCopyItemsWithJobs" style="width:17px;height:17px;flex-shrink:0;" /> <span>Also copy the jobs inside these items (as new, pending jobs)</span></label>
     <div class="error-text" id="prCopyItemsError"></div>
     <div class="modal-actions">
       <button class="btn btn-light" data-close="prCopyItemsModal">Cancel</button>
@@ -956,7 +957,7 @@ import {
   GoogleAuthProvider, signInWithPopup, EmailAuthProvider, linkWithCredential, updatePassword
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js";
 import {
-  getFirestore, collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, setDoc, onSnapshot, query, orderBy, where, serverTimestamp, Timestamp, arrayUnion
+  getFirestore, collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, setDoc, onSnapshot, query, orderBy, where, serverTimestamp, Timestamp, arrayUnion, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
 // ---------- CONFIG ----------
@@ -4563,9 +4564,13 @@ function startProjectListeners(){
   // banner on the landing page. A single-field "in" filter (no composite
   // index needed); which of these are actually assigned is filtered
   // client-side below.
-  const aq = query(collection(db, "progressJobs"), where("status", "in", ["pending","in_progress"]));
+  // Performance: ask Firestore for ONLY jobs that have an assignee (a
+  // single-field "!= null" filter, no composite index needed), instead of
+  // downloading every pending/in-progress job in every project (1,300+
+  // documents) on each page load and filtering on the device.
+  const aq = query(collection(db, "progressJobs"), where("assignedStaff", "!=", null));
   onSnapshot(aq, snap=>{
-    allAssignedProgressJobs = snap.docs.map(d=>({id:d.id, ...d.data()})).filter(j=> !!j.assignedStaff);
+    allAssignedProgressJobs = snap.docs.map(d=>({id:d.id, ...d.data()})).filter(j=> !!j.assignedStaff && (j.status==="pending" || j.status==="in_progress"));
     renderProjectList();
     if(document.getElementById("projectTasksModal") && document.getElementById("projectTasksModal").classList.contains("show")){
       renderProjectTasksAssignedBanner();
@@ -7790,6 +7795,314 @@ function prReportBindFilterControls(box){
   });
 }
 
+// ---------- Management summary pages (front of the Progress Report PDF) ----------
+// Page 1: status totals + donut + progress by item. Page 2: pending jobs per
+// item by job type, jobs closed per day, items needing attention. Page 3+:
+// staff performance from the saved history (progress saves + completions
+// counted by the staff name typed; entries closed by admin / authorised
+// users, approvals and rejections are never counted).
+function prPdfManagementPages(pdf, jobs, ctx){
+  const M = 40, W = 515, NAVY = "#1B3A5C", INK = "#0F1F2E", GREY = "#4A5A6A", LINE = "#D5DCE3";
+  const COL = { done:"#1F7A5A", submitted:"#2F5D9E", in_progress:"#B45309", pending:"#9AA6B2" };
+  const BLUE = "#2F5D9E";
+  let pageNo = 1, curSub = "MANAGEMENT SUMMARY";
+  const trunc = (s, w)=>{ s = String(s==null ? "" : s); const a = pdf.splitTextToSize(s, w); return a.length > 1 ? a[0].replace(/\s+$/,"") + "..." : (a[0] || ""); };
+  const segs = j=> String(j.unitLabel || "").split(" / ");
+  const topOf = j=> segs(j)[0] || "(no item)";
+  const areaOf = j=> segs(j).slice(0,2).join(" / ") || "(no item)";
+  const dt = v=>{ if(!v) return null; if(v.toDate) return v.toDate(); const d = new Date(v); return isNaN(d) ? null : d; };
+  const dkey = d=> d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
+  const shortDate = k=>{ const p = k.split("-"); const m = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][Number(p[1])-1] || ""; return `${p[2]} ${m}`; };
+
+  function header(sub){
+    curSub = sub;
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(8); pdf.setTextColor(GREY);
+    pdf.text("SAJ PROJECT PROGRESS REPORT  |  " + sub, M, 44);
+    pdf.setFontSize(17); pdf.setTextColor(INK);
+    pdf.text(trunc(ctx.project, 380), M, 64);
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY);
+    pdf.text("Generated " + ctx.generated, M+W, 44, { align:"right" });
+    pdf.text("Page " + pageNo, M+W, 58, { align:"right" });
+    pdf.setDrawColor(NAVY); pdf.setLineWidth(2); pdf.line(M, 72, M+W, 72); pdf.setLineWidth(0.5);
+    let y = 90;
+    if(ctx.scopeNote){ pdf.setFontSize(8); pdf.text(trunc(ctx.scopeNote, W), M, y); y += 14; }
+    pdf.setTextColor(INK);
+    return y;
+  }
+  function newPage(sub){ pdf.addPage(); pageNo++; return header(sub || curSub); }
+  function need(y, h, sub){ return (y + h > 800) ? newPage(sub) : y; }
+  function title(t, y){
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY);
+    pdf.text(t, M, y);
+    pdf.setFont(undefined,"normal"); pdf.setTextColor(INK);
+    return y + 16;
+  }
+  function barRow(label, done, total, y, color){
+    const pct = total ? Math.round(done/total*100) : 0;
+    pdf.setFontSize(9); pdf.setFont(undefined,"bold"); pdf.setTextColor(INK);
+    pdf.text(trunc(label, 165), M, y + 10);
+    pdf.setFont(undefined,"normal");
+    pdf.setFillColor("#E6EAEE"); pdf.rect(M+175, y, 230, 12, "F");
+    if(done > 0){ pdf.setFillColor(color || COL.done); pdf.rect(M+175, y, Math.max(1.5, 230*done/total), 12, "F"); }
+    pdf.setTextColor("#33424F");
+    pdf.text(`${done} / ${total}   ${pct}%`, M+W, y + 10, { align:"right" });
+    pdf.setTextColor(INK);
+    return y + 19;
+  }
+  function stat(list){
+    const s = { total:list.length, done:0, submitted:0, in_progress:0, pending:0 };
+    list.forEach(j=>{ if(s[j.status] !== undefined) s[j.status]++; else s.pending++; });
+    return s;
+  }
+  function groupBy(list, fn){
+    const m = new Map();
+    list.forEach(j=>{ const k = fn(j); if(!m.has(k)) m.set(k, []); m.get(k).push(j); });
+    return m;
+  }
+  function donutImg(s){
+    try{
+      const c = document.createElement("canvas"); c.width = c.height = 320;
+      const g = c.getContext("2d");
+      const parts = [["done",s.done],["submitted",s.submitted],["in_progress",s.in_progress],["pending",s.pending]];
+      g.lineWidth = 52;
+      if(!s.total){ g.beginPath(); g.arc(160,160,115,0,Math.PI*2); g.strokeStyle = COL.pending; g.stroke(); }
+      let a = -Math.PI/2;
+      parts.forEach(([k,n])=>{
+        if(!n) return;
+        const ang = n/s.total*Math.PI*2;
+        g.beginPath(); g.arc(160,160,115,a,a+ang); g.strokeStyle = COL[k]; g.stroke(); a += ang;
+      });
+      g.fillStyle = INK; g.textAlign = "center"; g.font = "bold 62px Helvetica, Arial, sans-serif";
+      g.fillText((s.total ? Math.round(s.done/s.total*100) : 0) + "%", 160, 170);
+      g.font = "26px Helvetica, Arial, sans-serif"; g.fillStyle = GREY;
+      g.fillText("complete", 160, 206);
+      return c.toDataURL("image/png");
+    }catch(e){ return null; }
+  }
+
+  const ord = ctx.order || {};
+  const sorted = jobs.slice().sort((a,b)=> (ord[a.unitPath] ?? 1e9) - (ord[b.unitPath] ?? 1e9));
+  const all = stat(sorted);
+  const pctOf = n=> all.total ? (n/all.total*100).toFixed(1).replace(/\.0$/,"") + "%" : "0%";
+
+  // ================= PAGE 1 =================
+  let y = header("MANAGEMENT SUMMARY");
+  const kp = [
+    [all.total, "Total jobs", "all items", NAVY],
+    [all.done, "Completed", pctOf(all.done), COL.done],
+    [all.in_progress, "In progress", pctOf(all.in_progress), COL.in_progress],
+    [all.submitted, "Awaiting approval", pctOf(all.submitted), COL.submitted],
+    [all.pending, "Pending", pctOf(all.pending), "#6B7885"]
+  ];
+  const kw = (W - 4*8) / 5;
+  kp.forEach((k,i)=>{
+    const x = M + i*(kw+8);
+    pdf.setDrawColor(LINE); pdf.rect(x, y, kw, 54);
+    pdf.setFillColor(k[3]); pdf.rect(x, y, kw, 3, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(18); pdf.setTextColor(INK); pdf.text(Number(k[0]).toLocaleString("en-US"), x+8, y+28);
+    pdf.setFontSize(8); pdf.text(k[1], x+8, y+40);
+    pdf.setFont(undefined,"normal"); pdf.setTextColor(GREY); pdf.text(k[2], x+8, y+50);
+  });
+  y += 70;
+  pdf.setDrawColor(LINE); pdf.rect(M, y, W, 130);
+  const img = donutImg(all);
+  if(img){ try{ pdf.addImage(img, "PNG", M+14, y+10, 110, 110); }catch(e){} }
+  pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text("Overall status", M+150, y+26);
+  [["done","Completed",all.done],["in_progress","In progress",all.in_progress],["submitted","Awaiting approval",all.submitted],["pending","Pending",all.pending]].forEach((r,i)=>{
+    const ly = y + 48 + i*20;
+    pdf.setFillColor(COL[r[0]]); pdf.rect(M+150, ly-8, 10, 10, "F");
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(10); pdf.setTextColor(INK);
+    pdf.text(`${r[1]}: ${Number(r[2]).toLocaleString("en-US")}`, M+168, ly);
+  });
+  y += 150;
+
+  const tops = groupBy(sorted, topOf);
+  y = title("Progress by item (completed / total jobs)", y);
+  let shown = 0;
+  tops.forEach((list, name)=>{
+    if(shown >= 16){ return; }
+    y = need(y, 22); const s = stat(list); y = barRow(name, s.done, s.total, y); shown++;
+  });
+  if(tops.size > 16){ pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`+ ${tops.size - 16} more item(s) - see the detailed register`, M, y+4); pdf.setTextColor(INK); y += 14; }
+  y += 16;
+  const areas = groupBy(sorted, areaOf);
+  if(areas.size > tops.size){
+    y = need(y, 60);
+    y = title("Progress by area (item / sub-item)", y);
+    let n = 0;
+    areas.forEach((list, name)=>{
+      if(n >= 16) return;
+      y = need(y, 22); const s = stat(list); y = barRow(name, s.done, s.total, y); n++;
+    });
+    if(areas.size > 16){ pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`+ ${areas.size - 16} more area(s)`, M, y+4); pdf.setTextColor(INK); y += 14; }
+  }
+  pdf.setFontSize(8); pdf.setTextColor(GREY);
+  pdf.text("Detailed job register follows after the summary pages.", M, 815);
+
+  // ================= PAGE 2 =================
+  y = newPage("STAGE ANALYSIS");
+  const topNames = Array.from(tops.keys()).slice(0, 7);
+  const byName = groupBy(sorted, j=> String(j.jobLabel || "").trim().toLowerCase());
+  const nameRows = Array.from(byName.entries()).map(([k, list])=>({ name: String(list[0].jobLabel||"").trim() || "(unnamed)", list }));
+  nameRows.sort((a,b)=> b.list.length - a.list.length || a.name.localeCompare(b.name));
+  const nameW = 140, cw = (W - nameW) / Math.max(1, topNames.length);
+  function matrixHead(yy){
+    pdf.setFillColor(NAVY); pdf.rect(M, yy, W, 20, "F");
+    pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(8);
+    pdf.text("Job type", M+6, yy+13);
+    topNames.forEach((t,i)=> pdf.text(trunc(t, cw-6), M+nameW+i*cw+cw/2, yy+13, { align:"center" }));
+    pdf.setTextColor(INK); pdf.setFont(undefined,"normal");
+    return yy + 20;
+  }
+  y = title("Pending jobs per item, by job type", y);
+  y = matrixHead(y);
+  const cell = (list, top)=>{ const l = list.filter(j=> topOf(j) === top); return { p: l.filter(j=> j.status === "pending").length, d: l.filter(j=> j.status === "done").length, t: l.length }; };
+  nameRows.forEach(r=>{
+    if(y + 24 > 790){ y = newPage(); y = matrixHead(y); }
+    pdf.setDrawColor(LINE); pdf.line(M, y, M+W, y);
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.text(trunc(r.name, nameW-10), M+6, y+15);
+    topNames.forEach((t,i)=>{
+      const c = cell(r.list, t); const cx = M + nameW + i*cw + cw/2;
+      if(!c.t){ pdf.setFont(undefined,"normal"); pdf.setTextColor("#9AA6B2"); pdf.setFontSize(9); pdf.text("-", cx, y+15, { align:"center" }); pdf.setTextColor(INK); return; }
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.text(String(c.p), cx, y+12, { align:"center" });
+      pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor("#1F6B4F"); pdf.text(`${c.d} done`, cx, y+21, { align:"center" }); pdf.setTextColor(INK);
+    });
+    y += 26;
+  });
+  if(y + 28 > 790){ y = newPage(); }
+  pdf.setFillColor("#EEF2F6"); pdf.rect(M, y, W, 28, "F");
+  pdf.setDrawColor(NAVY); pdf.line(M, y, M+W, y);
+  pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.text("All jobs pending", M+6, y+17);
+  topNames.forEach((t,i)=>{
+    const l = tops.get(t) || []; const s = stat(l); const cx = M + nameW + i*cw + cw/2;
+    pdf.setFontSize(12); pdf.text(String(s.pending), cx, y+13, { align:"center" });
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor("#1F6B4F"); pdf.text(`${s.done} done`, cx, y+23, { align:"center" }); pdf.setTextColor(INK); pdf.setFont(undefined,"bold");
+  });
+  y += 36;
+  pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(GREY);
+  pdf.text("Big number = jobs still pending (not started). 'done' = completed jobs. In-progress and awaiting-approval jobs are in the totals on page 1." + (tops.size > 7 ? " Only the first 7 items are shown." : ""), M, y, { maxWidth: W });
+  pdf.setTextColor(INK); y += 22;
+
+  // jobs closed per day
+  const perDay = {};
+  sorted.forEach(j=>{ if(j.status === "done"){ const d = dt(j.completedAt); if(d){ const k = dkey(d); perDay[k] = (perDay[k]||0) + 1; } } });
+  const dayKeys = Object.keys(perDay).sort().slice(-14);
+  y = need(y, 150);
+  y = title("Jobs completed per day", y);
+  if(!dayKeys.length){
+    pdf.setFontSize(9); pdf.setTextColor(GREY); pdf.text("No completed jobs yet.", M, y+8); pdf.setTextColor(INK); y += 26;
+  }else{
+    const mx = Math.max.apply(null, dayKeys.map(k=> perDay[k])); const ch = 80, bw = Math.min(36, (W-20)/dayKeys.length - 8);
+    dayKeys.forEach((k,i)=>{
+      const x = M + 10 + i*(bw+8), h = Math.max(2, perDay[k]/mx*ch);
+      pdf.setFillColor(COL.done); pdf.rect(x, y + ch - h + 12, bw, h, "F");
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(8); pdf.setTextColor(INK); pdf.text(String(perDay[k]), x+bw/2, y + ch - h + 9, { align:"center" });
+      pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor(GREY); pdf.text(shortDate(k), x+bw/2, y + ch + 24, { align:"center" });
+    });
+    pdf.setTextColor(INK); y += ch + 38;
+  }
+
+  // attention
+  const att = [];
+  const notStarted = Array.from(tops.entries()).filter(([n,l])=>{ const s = stat(l); return s.total > 0 && s.done === 0 && s.in_progress === 0 && s.submitted === 0; });
+  if(notStarted.length && notStarted.length < tops.size){
+    att.push(`Not started: ${notStarted.map(([n])=> n).join(", ")} (0 of ${notStarted.reduce((a,[n,l])=> a + l.length, 0)} jobs completed).`);
+  }else if(notStarted.length && notStarted.length === tops.size){
+    att.push("No job has been started yet.");
+  }
+  const zeroTypes = nameRows.filter(r=> r.list.every(j=> j.status === "pending")).map(r=> r.name);
+  if(zeroTypes.length && zeroTypes.length < nameRows.length) att.push(`Job types with nothing started: ${zeroTypes.slice(0,8).join(", ")}${zeroTypes.length > 8 ? " and " + (zeroTypes.length-8) + " more" : ""}.`);
+  if(all.submitted) att.push(`${all.submitted} job(s) awaiting approval.`);
+  const inProg = sorted.filter(j=> j.status === "in_progress");
+  if(inProg.length) att.push(`In progress (${inProg.length}): ${inProg.slice(0,5).map(j=> `${j.unitLabel || ""} - ${j.jobLabel || ""}`).join("; ")}${inProg.length > 5 ? "; ..." : ""}`);
+  if(!att.length) att.push("Nothing flagged.");
+  const attLines = att.map(a=> pdf.splitTextToSize("- " + a, W-24));
+  const attH = 30 + attLines.reduce((s,l)=> s + l.length*12 + 3, 0);
+  y = need(y, attH + 4);
+  pdf.setDrawColor(LINE); pdf.rect(M, y, W, attH); pdf.setFillColor("#B45309"); pdf.rect(M, y, 3, attH, "F");
+  pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text("Items needing management attention", M+14, y+18);
+  pdf.setFont(undefined,"normal"); pdf.setFontSize(9); pdf.setTextColor(INK);
+  let ay = y + 34;
+  attLines.forEach(l=>{ pdf.text(l, M+14, ay); ay += l.length*12 + 3; });
+
+  // ================= PAGE 3: staff performance =================
+  y = newPage("STAFF PERFORMANCE");
+  const rows = new Map(), seen = new Set();
+  let notCounted = 0, minD = "", maxD = "";
+  sorted.forEach(j=>{
+    (j.logs || []).forEach(l=>{
+      const date = String(l.date || "");
+      if(ctx.from && date && date < ctx.from) return;
+      if(ctx.to && date && date > ctx.to) return;
+      if(l.adminClosed){ notCounted++; return; }
+      if(l.approved || l.rejected) return;
+      const staff = String(l.staffName || "").trim();
+      if(!staff || !date) return;
+      const job = String(j.jobLabel || "").trim() || "(unnamed)";
+      const kind = l.completion ? "c" : "p";
+      const dk = [date, staff.toLowerCase(), job.toLowerCase(), kind, j.id].join("|");
+      if(seen.has(dk)) return; seen.add(dk);
+      const rk = [date, staff.toLowerCase(), job.toLowerCase()].join("|");
+      if(!rows.has(rk)) rows.set(rk, { date, staff, job, p:0, c:0 });
+      rows.get(rk)[kind]++;
+      if(!minD || date < minD) minD = date; if(!maxD || date > maxD) maxD = date;
+    });
+  });
+  const list = Array.from(rows.values()).sort((a,b)=> a.date.localeCompare(b.date) || a.staff.localeCompare(b.staff) || a.job.localeCompare(b.job));
+  pdf.setFontSize(9); pdf.setTextColor(GREY);
+  pdf.text(minD ? `Period: ${minD}${maxD !== minD ? " to " + maxD : ""}.  Counted by the staff name entered when saving progress or submitting a job as completed. Jobs closed by admin or authorised users are not counted.` : "Counted by the staff name entered when saving progress or submitting a job as completed.", M, y, { maxWidth: W });
+  pdf.setTextColor(INK); y += 36;
+  if(!list.length){
+    pdf.setFontSize(10); pdf.text("No staff entries yet for this selection. (Jobs closed by admin or authorised users are not counted.)", M, y, { maxWidth: W }); y += 24;
+  }else{
+    const cx = [M+6, M+70, M+185, M+W-120, M+W-62];
+    function sHead(yy){
+      pdf.setFillColor(NAVY); pdf.rect(M, yy, W, 20, "F"); pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(8);
+      pdf.text("Date", cx[0], yy+13); pdf.text("Staff", cx[1], yy+13); pdf.text("Job type", cx[2], yy+13);
+      pdf.text("Progress", cx[3]+50, yy+13, { align:"right" }); pdf.text("Completed", cx[4]+54, yy+13, { align:"right" });
+      pdf.setTextColor(INK); return yy + 20;
+    }
+    y = title("Work by staff member, by day", y); y = sHead(y);
+    list.forEach(r=>{
+      if(y + 16 > 800){ y = newPage(); y = sHead(y); }
+      pdf.setDrawColor(LINE); pdf.line(M, y, M+W, y);
+      pdf.setFont(undefined,"normal"); pdf.setFontSize(8.5); pdf.text(r.date, cx[0], y+11);
+      pdf.setFont(undefined,"bold"); pdf.text(trunc(r.staff, 108), cx[1], y+11);
+      pdf.setFont(undefined,"normal"); pdf.text(trunc(r.job, M+W-125-cx[2]), cx[2], y+11);
+      pdf.text(String(r.p || "-"), cx[3]+50, y+11, { align:"right" });
+      pdf.setFont(undefined,"bold"); pdf.setTextColor("#1F6B4F"); pdf.text(String(r.c || "-"), cx[4]+54, y+11, { align:"right" }); pdf.setTextColor(INK);
+      y += 16;
+    });
+    pdf.setDrawColor(LINE); pdf.line(M, y, M+W, y);
+    y += 12; pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(GREY);
+    pdf.text("Progress = jobs the person saved progress on that day (counted once per job per day). Completed = jobs they submitted as finished.", M, y, { maxWidth: W });
+    pdf.setTextColor(INK); y += 24;
+
+    const tot = new Map();
+    list.forEach(r=>{ const k = r.staff.toLowerCase(); if(!tot.has(k)) tot.set(k, { staff:r.staff, p:0, c:0 }); tot.get(k).p += r.p; tot.get(k).c += r.c; });
+    const tl = Array.from(tot.values()).sort((a,b)=> (b.c+b.p) - (a.c+a.p)).slice(0, 20);
+    y = need(y, 40 + tl.length*19);
+    y = title("Total per staff member, whole period", y);
+    const mx = Math.max.apply(null, tl.map(t=> t.c + t.p)) || 1, track = 250;
+    tl.forEach(t=>{
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(9); pdf.text(trunc(t.staff, 90), M, y+10);
+      pdf.setFillColor(COL.done); pdf.rect(M+100, y, track*t.c/mx, 12, "F");
+      pdf.setFillColor(BLUE); pdf.rect(M+100+track*t.c/mx, y, track*t.p/mx, 12, "F");
+      pdf.setFont(undefined,"normal"); pdf.setTextColor("#33424F"); pdf.text(`${t.c} completed + ${t.p} progress`, M+100+track*(t.c+t.p)/mx+8, y+10); pdf.setTextColor(INK);
+      y += 19;
+    });
+    y += 12; pdf.setFillColor(COL.done); pdf.rect(M, y-8, 9, 9, "F"); pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.text("Completed jobs", M+14, y);
+    pdf.setFillColor(BLUE); pdf.rect(M+100, y-8, 9, 9, "F"); pdf.text("Progress entries", M+114, y); y += 24;
+  }
+  if(notCounted){
+    y = need(y, 50);
+    pdf.setDrawColor(LINE); pdf.rect(M, y, W, 36); pdf.setFillColor("#6B7885"); pdf.rect(M, y, 3, 36, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(9); pdf.setTextColor(NAVY); pdf.text("Not counted", M+12, y+14);
+    pdf.setFont(undefined,"normal"); pdf.setTextColor(INK); pdf.text(`${notCounted} history entr${notCounted===1?"y was":"ies were"} closed by admin or an authorised user, so no staff member is credited for them.`, M+12, y+27, { maxWidth: W-24 });
+  }
+  pdf.setTextColor(INK); pdf.setFont(undefined,"normal");
+}
+
 // PDF export is admin or admin-approved-staff only, matching the app's
 // other report exports. It honors ALL filters currently selected on the
 // Completion Report tab: the item filter (scopes everything, including the
@@ -7832,8 +8145,18 @@ function prDownloadPdf(){
   const margin = 40;
   let y = 50;
   const lineHeight = 15;
+  // Management summary pages (status charts, per-item pending by job type,
+  // staff performance) come first; the detailed register follows.
+  prPdfManagementPages(pdf, scopedJobs, {
+    project: prCurrentProjectName,
+    generated: new Date().toLocaleString("en-GB"),
+    scopeNote: [itemFilterLabel ? `Item(s): ${itemFilterLabel}` : "", dateFilterLabel ? `Date filter: ${dateFilterLabel}` : ""].filter(Boolean).join("   |   "),
+    from: prReportDateFrom || "", to: prReportDateTo || "",
+    order: treeOrderIndex
+  });
+  pdf.addPage();
   pdf.setFontSize(18);
-  pdf.text("SAJ Project Progress Report", margin, y);
+  pdf.text("SAJ Project Progress Report - Detailed Job Register", margin, y);
   y += 26;
   pdf.setFontSize(12);
   pdf.text(`Project: ${prCurrentProjectName}`, margin, y);
@@ -8218,7 +8541,8 @@ $("prNumGoBtn").addEventListener("click", async ()=>{
 
 // ---- Copy items (tree nodes) to other places in the tree ----
 // Copies the ticked items, with everything nested under them, into one or more
-// destinations. Jobs are NOT copied here (use "Copy jobs to other units").
+// destinations. Jobs are copied too when "Also copy the jobs" is ticked
+// (as fresh pending jobs, no progress/photos/assignments carried over).
 // Items whose name already exists at the destination are skipped.
 let prCopyItemsIds = [];
 let prCopyItemsTargets = new Set();
@@ -8233,7 +8557,8 @@ function prOpenCopyItems(ids){
   $("prCopyItemsError").textContent = "";
   const here = prCustomizeBreadcrumb.join(">");
   const srcPaths = ids.map(id=> [...prCustomizeBreadcrumb, id].join(">"));
-  $("prCopyItemsSummary").textContent = `Copying ${ids.length} item(s) with everything inside them. Tick where to put them. Jobs are not copied.`;
+  $("prCopyItemsSummary").textContent = `Copying ${ids.length} item(s) with everything inside them. Tick where to put them. Tick the box below to copy their jobs too.`;
+  $("prCopyItemsWithJobs").checked = true;
   const rows = [];
   // top level, only when we're not already there
   rows.push({ path:"", label:"(Top level)", depth:0, disabled: prCustomizeBreadcrumb.length===0 });
@@ -8255,29 +8580,81 @@ function prOpenCopyItems(ids){
   showModal("prCopyItemsModal");
 }
 
+// Same as prCloneNodeFresh, but also records old path -> new path/label for every
+// cloned node so the jobs attached to the old nodes can be re-created on the copies.
+function prCloneNodeFreshMap(n, oldPath, newPath, newLabels, map){
+  const id = prNodeIdGen();
+  const op = [...oldPath, n.id], np = [...newPath, id], nl = [...newLabels, n.label];
+  map.push({ oldPath: op.join(">"), newPath: np.join(">"), newLabel: nl.join(" / ") });
+  return { id, label: n.label, children: (n.children||[]).map(c=> prCloneNodeFreshMap(c, op, np, nl, map)) };
+}
+
 $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
   if(!prCopyItemsTargets.size){ $("prCopyItemsError").textContent = "Tick at least one place to copy to."; return; }
   $("prCopyItemsGoBtn").disabled = true;
   try{
+    const withJobs = !!$("prCopyItemsWithJobs").checked;
     const nodes = prCloneNodes();
     const src = prGetSiblingsRef(nodes, prCustomizeBreadcrumb);
     const items = (src||[]).filter(n=> prCopyItemsIds.includes(n.id));
     let added = 0, skipped = 0;
+    const jobDocs = [];
     for(const tp of prCopyItemsTargets){
-      const dest = tp === "" ? nodes : prGetSiblingsRef(nodes, tp.split(">"));
+      const destIds = tp === "" ? [] : tp.split(">");
+      const dest = tp === "" ? nodes : prGetSiblingsRef(nodes, destIds);
       if(!dest) continue;
+      const destLabels = prPathLabels(destIds);
       items.forEach(n=>{
         const exists = dest.some(x=> String(x.label||"").trim().toLowerCase() === String(n.label||"").trim().toLowerCase());
         if(exists){ skipped++; return; }
-        dest.push(prCloneNodeFresh(n));
+        if(withJobs){
+          const map = [];
+          dest.push(prCloneNodeFreshMap(n, prCustomizeBreadcrumb, destIds, destLabels, map));
+          map.forEach(m=> prJobs.filter(j=> j.unitPath === m.oldPath).forEach(j=> jobDocs.push({ m, j })));
+        }else{
+          dest.push(prCloneNodeFresh(n));
+        }
         added++;
       });
     }
     if(added) await prSaveTree({ nodes });
+    let jobsCopied = 0, jobsFailed = false;
+    if(added && withJobs && jobDocs.length){
+      // Written in groups of 400 (Firestore allows 500 per batch) so a big copy
+      // never fires thousands of writes at once; each group is all-or-nothing.
+      try{
+        for(let i=0; i<jobDocs.length; i+=400){
+          const batch = writeBatch(db);
+          jobDocs.slice(i, i+400).forEach(({m, j})=>{
+            batch.set(doc(collection(db,"progressJobs")), {
+              projectId: prCurrentProjectId,
+              unitPath: m.newPath, unitLabel: m.newLabel,
+              jobLabel: j.jobLabel, status: "pending",
+              currentStaff: null, currentNote: null,
+              photoRequired: j.photoRequired || false,
+              customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
+              logs: [],
+              completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
+              createdAt: serverTimestamp(), createdBy: currentUser ? (currentUser.email||null) : null
+            });
+          });
+          await batch.commit();
+          jobsCopied += Math.min(400, jobDocs.length - i);
+        }
+      }catch(jerr){
+        console.error(jerr);
+        jobsFailed = true;
+      }
+    }
     hideModal("prCopyItemsModal");
-    alert(added
-      ? `Copied ${added} item(s).${skipped ? ` ${skipped} skipped because the same name already exists there.` : ""}`
-      : "Nothing copied — the same names already exist in the chosen place(s).");
+    const skipTxt = skipped ? ` ${skipped} skipped because the same name already exists there.` : "";
+    if(!added){
+      alert("Nothing copied — the same names already exist in the chosen place(s).");
+    }else if(jobsFailed){
+      alert(`Copied ${added} item(s), but only ${jobsCopied} of ${jobDocs.length} job(s) could be copied.${skipTxt} Check your connection, then use "Copy jobs to other units" for the rest.`);
+    }else{
+      alert(`Copied ${added} item(s)${withJobs ? ` and ${jobsCopied} job(s)` : ""}.${skipTxt}`);
+    }
   }catch(err){
     console.error(err);
     $("prCopyItemsError").textContent = "Could not copy. Check your connection and try again.";
