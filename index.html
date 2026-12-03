@@ -7859,11 +7859,11 @@ function prPdfManagementPages(pdf, jobs, ctx){
     list.forEach(j=>{ const k = fn(j); if(!m.has(k)) m.set(k, []); m.get(k).push(j); });
     return m;
   }
-  function donutImg(s){
+  function donutImg(s, small){
     try{
       const c = document.createElement("canvas"); c.width = c.height = 320;
       const g = c.getContext("2d");
-      const parts = [["done",s.done],["submitted",s.submitted],["in_progress",s.in_progress],["pending",s.pending]];
+      const parts = [["done",s.done],["in_progress",s.in_progress],["submitted",s.submitted],["pending",s.pending]];
       g.lineWidth = 52;
       if(!s.total){ g.beginPath(); g.arc(160,160,115,0,Math.PI*2); g.strokeStyle = COL.pending; g.stroke(); }
       let a = -Math.PI/2;
@@ -7873,9 +7873,8 @@ function prPdfManagementPages(pdf, jobs, ctx){
         g.beginPath(); g.arc(160,160,115,a,a+ang); g.strokeStyle = COL[k]; g.stroke(); a += ang;
       });
       g.fillStyle = INK; g.textAlign = "center"; g.font = "bold 62px Helvetica, Arial, sans-serif";
-      g.fillText((s.total ? Math.round(s.done/s.total*100) : 0) + "%", 160, 170);
-      g.font = "26px Helvetica, Arial, sans-serif"; g.fillStyle = GREY;
-      g.fillText("complete", 160, 206);
+      g.fillText((s.total ? Math.round(s.done/s.total*100) : 0) + "%", 160, small ? 182 : 170);
+      if(!small){ g.font = "26px Helvetica, Arial, sans-serif"; g.fillStyle = GREY; g.fillText("complete", 160, 206); }
       return c.toDataURL("image/png");
     }catch(e){ return null; }
   }
@@ -7941,47 +7940,101 @@ function prPdfManagementPages(pdf, jobs, ctx){
 
   // ================= PAGE 2 =================
   y = newPage("STAGE ANALYSIS");
-  const topNames = Array.from(tops.keys()).slice(0, 7);
-  const byName = groupBy(sorted, j=> String(j.jobLabel || "").trim().toLowerCase());
-  const nameRows = Array.from(byName.entries()).map(([k, list])=>({ name: String(list[0].jobLabel||"").trim() || "(unnamed)", list }));
-  nameRows.sort((a,b)=> b.list.length - a.list.length || a.name.localeCompare(b.name));
-  const nameW = 140, cw = (W - nameW) / Math.max(1, topNames.length);
-  function matrixHead(yy){
+  // ---- camp cards (ring + counts) ----
+  const campNames = Array.from(tops.keys());
+  const cardW = (W - 10) / 2, cardH = 84;
+  campNames.slice(0, 8).forEach((nm, i)=>{
+    const st = stat(tops.get(nm));
+    const cx0 = M + (i % 2) * (cardW + 10), cy0 = y + Math.floor(i / 2) * (cardH + 10);
+    pdf.setDrawColor(LINE); pdf.setLineWidth(0.5); pdf.rect(cx0, cy0, cardW, cardH);
+    const im = donutImg(st, true);
+    if(im){ try{ pdf.addImage(im, "PNG", cx0 + 10, cy0 + 10, 64, 64); }catch(e){} }
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(10); pdf.setTextColor(NAVY);
+    pdf.text(trunc(`${nm} - ${st.total} jobs`, cardW - 96), cx0 + 86, cy0 + 20);
+    [["Done", st.done, COL.done],["In progress", st.in_progress, COL.in_progress],["Awaiting approval", st.submitted, COL.submitted],["Pending", st.pending, COL.pending]].forEach((q, k)=>{
+      const qx = cx0 + 86 + (k % 2) * 80, qy = cy0 + 34 + Math.floor(k / 2) * 24;
+      pdf.setFillColor(q[2]); pdf.rect(qx, qy, 3, 19, "F");
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(12); pdf.setTextColor(INK); pdf.text(String(q[1]), qx + 7, qy + 9);
+      pdf.setFont(undefined,"normal"); pdf.setFontSize(6.5); pdf.setTextColor(GREY); pdf.text(q[0], qx + 7, qy + 17);
+    });
+  });
+  y += Math.ceil(Math.min(campNames.length, 8) / 2) * (cardH + 10) + 12;
+  if(campNames.length > 8){ pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`+ ${campNames.length - 8} more item(s) - see page 1`, M, y + 6); y += 14; }
+  pdf.setTextColor(INK);
+
+  // ---- job-type table: done / total per camp, grouped by area ----
+  const jn = j=> String(j.jobLabel || "").trim() || "(unnamed)";
+  const byName = groupBy(sorted, j=> jn(j).toLowerCase());
+  const nameRows = Array.from(byName.entries()).map(([k, l])=>({ name: jn(l[0]), list: l }));
+  const lvl1 = j=> segs(j)[1] || "", lvl2 = j=> segs(j)[2] || "";
+  const sigs = new Map();
+  sorted.forEach(j=>{ const a = lvl1(j), b = lvl2(j); if(!sigs.has(a)) sigs.set(a, new Map()); const m = sigs.get(a); if(!m.has(b)) m.set(b, new Set()); m.get(b).add(jn(j).toLowerCase()); });
+  const gLabel = new Map(); // "a|b" -> group title
+  sigs.forEach((m, a)=>{
+    const keys = Array.from(m.keys()), par = keys.map((_, i)=> i);
+    const find = i=> par[i] === i ? i : (par[i] = find(par[i]));
+    for(let i = 0; i < keys.length; i++) for(let k = i + 1; k < keys.length; k++){
+      const A = m.get(keys[i]), B = m.get(keys[k]); let inter = 0; A.forEach(x=>{ if(B.has(x)) inter++; });
+      const uni = A.size + B.size - inter;
+      if(uni && inter / uni >= 0.5) par[find(k)] = find(i);
+    }
+    const roots = new Set(keys.map((_, i)=> find(i)));
+    keys.forEach((kk, i)=>{
+      const r = find(i);
+      gLabel.set(a + "|" + kk, roots.size === 1 ? (a || "All jobs") : [a, keys[r]].filter(Boolean).join(" / "));
+    });
+  });
+  const groups = new Map(); // title -> Map(nameLower -> {name, byCamp})
+  sorted.forEach(j=>{
+    const t = gLabel.get(lvl1(j) + "|" + lvl2(j)) || "All jobs";
+    if(!groups.has(t)) groups.set(t, new Map());
+    const rows = groups.get(t), k = jn(j).toLowerCase();
+    if(!rows.has(k)) rows.set(k, { name: jn(j), byCamp: new Map() });
+    const bc = rows.get(k).byCamp, c = topOf(j);
+    if(!bc.has(c)) bc.set(c, []);
+    bc.get(c).push(j);
+  });
+  const tCamps = campNames.slice(0, 6);
+  const nameW = 150, colW = (W - nameW) / Math.max(1, tCamps.length), barW = Math.max(24, Math.min(56, colW - 40));
+  y = need(y, 70);
+  y = title("Done / total jobs per camp, by job type", y);
+  pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(GREY);
+  pdf.text("Green = done, amber = in progress, blue = awaiting approval, grey = pending. A dash means that camp has no such job." + (campNames.length > 6 ? " Only the first 6 items are shown." : ""), M, y - 4, { maxWidth: W });
+  pdf.setTextColor(INK); y += 8;
+  function tHead(yy){
     pdf.setFillColor(NAVY); pdf.rect(M, yy, W, 20, "F");
     pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(8);
-    pdf.text("Job type", M+6, yy+13);
-    topNames.forEach((t,i)=> pdf.text(trunc(t, cw-6), M+nameW+i*cw+cw/2, yy+13, { align:"center" }));
+    pdf.text("Job type", M + 6, yy + 13);
+    tCamps.forEach((t, i)=> pdf.text(trunc(t, colW - 6), M + nameW + i * colW + colW / 2, yy + 13, { align:"center" }));
     pdf.setTextColor(INK); pdf.setFont(undefined,"normal");
     return yy + 20;
   }
-  y = title("Pending jobs per item, by job type", y);
-  y = matrixHead(y);
-  const cell = (list, top)=>{ const l = list.filter(j=> topOf(j) === top); return { p: l.filter(j=> j.status === "pending").length, d: l.filter(j=> j.status === "done").length, t: l.length }; };
-  nameRows.forEach(r=>{
-    if(y + 24 > 790){ y = newPage(); y = matrixHead(y); }
-    pdf.setDrawColor(LINE); pdf.line(M, y, M+W, y);
-    pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.text(trunc(r.name, nameW-10), M+6, y+15);
-    topNames.forEach((t,i)=>{
-      const c = cell(r.list, t); const cx = M + nameW + i*cw + cw/2;
-      if(!c.t){ pdf.setFont(undefined,"normal"); pdf.setTextColor("#9AA6B2"); pdf.setFontSize(9); pdf.text("-", cx, y+15, { align:"center" }); pdf.setTextColor(INK); return; }
-      pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.text(String(c.p), cx, y+12, { align:"center" });
-      pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor("#1F6B4F"); pdf.text(`${c.d} done`, cx, y+21, { align:"center" }); pdf.setTextColor(INK);
+  y = tHead(y);
+  groups.forEach((rows, gt)=>{
+    if(y + 40 > 800){ y = newPage(); y = tHead(y); }
+    pdf.setFillColor("#EEF2F6"); pdf.rect(M, y, W, 17, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.setTextColor(NAVY); pdf.text(trunc(gt, W - 12), M + 6, y + 12);
+    pdf.setTextColor(INK); y += 17;
+    rows.forEach(r=>{
+      if(y + 18 > 800){ y = newPage(); y = tHead(y); }
+      pdf.setDrawColor("#E6EAEE"); pdf.line(M, y + 18, M + W, y + 18);
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(8); pdf.text(trunc(r.name, nameW - 10), M + 6, y + 12);
+      tCamps.forEach((t, i)=>{
+        const l = r.byCamp.get(t), x0 = M + nameW + i * colW;
+        if(!l){ pdf.setFont(undefined,"normal"); pdf.setTextColor("#9AA6B2"); pdf.setFontSize(9); pdf.text("-", x0 + colW / 2, y + 12, { align:"center" }); pdf.setTextColor(INK); return; }
+        const st = stat(l), bx = x0 + (colW - barW - 34) / 2;
+        pdf.setFillColor(COL.pending); pdf.rect(bx, y + 4, barW, 10, "F");
+        let off = 0;
+        [["done", st.done],["in_progress", st.in_progress],["submitted", st.submitted]].forEach(([k, n])=>{
+          if(!n) return; const w = barW * n / st.total; pdf.setFillColor(COL[k]); pdf.rect(bx + off, y + 4, w, 10, "F"); off += w;
+        });
+        pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(st.done ? "#1F6B4F" : "#33424F");
+        pdf.text(`${st.done}/${st.total}`, bx + barW + 4, y + 12); pdf.setTextColor(INK);
+      });
+      y += 18;
     });
-    y += 26;
   });
-  if(y + 28 > 790){ y = newPage(); }
-  pdf.setFillColor("#EEF2F6"); pdf.rect(M, y, W, 28, "F");
-  pdf.setDrawColor(NAVY); pdf.line(M, y, M+W, y);
-  pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.text("All jobs pending", M+6, y+17);
-  topNames.forEach((t,i)=>{
-    const l = tops.get(t) || []; const s = stat(l); const cx = M + nameW + i*cw + cw/2;
-    pdf.setFontSize(12); pdf.text(String(s.pending), cx, y+13, { align:"center" });
-    pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor("#1F6B4F"); pdf.text(`${s.done} done`, cx, y+23, { align:"center" }); pdf.setTextColor(INK); pdf.setFont(undefined,"bold");
-  });
-  y += 36;
-  pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(GREY);
-  pdf.text("Big number = jobs still pending (not started). 'done' = completed jobs. In-progress and awaiting-approval jobs are in the totals on page 1." + (tops.size > 7 ? " Only the first 7 items are shown." : ""), M, y, { maxWidth: W });
-  pdf.setTextColor(INK); y += 22;
+  y += 14;
 
   // jobs closed per day
   const perDay = {};
