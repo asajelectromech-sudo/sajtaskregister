@@ -6550,10 +6550,22 @@ function prOrphanJobs(){
   const valid = new Set(prFlattenTree().map(u=> u.unitPath));
   return prJobsRaw.filter(j=> !valid.has(j.unitPath || ""));
 }
+// Manual job order: each job may carry a number "order" (set when the admin moves
+// jobs up/down, or when jobs are added/copied). Jobs without one (older jobs) use
+// their creation time, so they keep the order they were created in. Because
+// prJobs is sorted once here, every screen and the PDF show the same order.
+function prJobKey(j){
+  if(Number.isFinite(j.order)) return j.order;
+  const c = j.createdAt;
+  return (c && typeof c.toMillis === "function") ? c.toMillis() : 0;
+}
+function prJobCmp(a, b){ return (prJobKey(a) - prJobKey(b)) || String(a.id).localeCompare(String(b.id)); }
 function prRecomputeJobs(){
-  if(!prTreeDoc){ prJobs = prJobsRaw; return; }   // tree not loaded yet - do not hide anything
-  const valid = new Set(prFlattenTree().map(u=> u.unitPath));
-  prJobs = prJobsRaw.filter(j=> valid.has(j.unitPath || ""));
+  if(!prTreeDoc){ prJobs = prJobsRaw.slice().sort(prJobCmp); return; }   // tree not loaded yet - do not hide anything
+  // Each job also gets its item's CURRENT full name from the tree, so renaming an
+  // item (e.g. "Labour camp 2" -> "Labour Camp 2") shows up in reports and the PDF.
+  const labels = new Map(prFlattenTree().map(u=> [u.unitPath, u.label]));
+  prJobs = prJobsRaw.filter(j=> labels.has(j.unitPath || "")).map(j=> ({ ...j, unitLabel: labels.get(j.unitPath) })).sort(prJobCmp);
   prUpdateOrphanBtn();
 }
 function prUpdateOrphanBtn(){
@@ -8827,7 +8839,7 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
         if(withJobs){
           const map = [];
           dest.push(prCloneNodeFreshMap(n, prCustomizeBreadcrumb, destIds, destLabels, map));
-          map.forEach(m=> prJobs.filter(j=> j.unitPath === m.oldPath).forEach(j=> jobDocs.push({ m, j })));
+          map.forEach(m=> prJobs.filter(j=> j.unitPath === m.oldPath).forEach((j, rank)=> jobDocs.push({ m, j, rank })));
         }else{
           dest.push(prCloneNodeFresh(n));
         }
@@ -8840,14 +8852,15 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
       // Written in groups of 400 (Firestore allows 500 per batch) so a big copy
       // never fires thousands of writes at once; each group is all-or-nothing.
       try{
+        const baseOrder = Date.now();
         const chunks = [];
         for(let i=0; i<jobDocs.length; i+=400) chunks.push(jobDocs.slice(i, i+400));
         jobsCopied = await prRunBatches(chunks, (batch, part)=>{
-          part.forEach(({m, j})=>{
+          part.forEach(({m, j, rank})=>{
             batch.set(doc(collection(db,"progressJobs")), {
               projectId: prCurrentProjectId,
               unitPath: m.newPath, unitLabel: m.newLabel,
-              jobLabel: j.jobLabel, status: "pending",
+              jobLabel: j.jobLabel, status: "pending", order: baseOrder + rank,
               currentStaff: null, currentNote: null,
               photoRequired: j.photoRequired || false,
               customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
@@ -9137,12 +9150,14 @@ function prOpenJobsEditor(path){
   crumbBox.innerHTML = `Jobs for <b>${escapeHtml(labelParts.join(" / "))}</b> <button class="btn btn-light" id="prJobsBackBtn" style="padding:3px 10px;font-size:12px;">&larr; Back</button>`;
   document.getElementById("prJobsBackBtn").addEventListener("click", ()=>{ prJobsEditorPath=null; prCopyPanelOpen=false; prCopyTargetIds=new Set(); renderPrTreeEditor(); });
 
-  const jobRows = unitJobs.map(j=> `
+  const jobRows = unitJobs.map((j, idx)=> `
     <div class="card" style="cursor:default;">
       <div class="card-body">
         <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
           <input type="checkbox" class="pr-job-copy-check" data-id="${j.id}" ${prJobsSelectedIds.has(j.id) ? "checked" : ""} style="width:17px;height:17px;flex-shrink:0;" />
-          <span style="flex:1;">${escapeHtml(j.jobLabel)}</span>
+          <input type="text" class="pr-job-name" data-id="${j.id}" data-orig="${escapeHtml(j.jobLabel)}" value="${escapeHtml(j.jobLabel)}" style="flex:1 1 150px;min-width:0;padding:8px;border:1px solid var(--border);border-radius:8px;" />
+          <button type="button" class="btn btn-light pr-job-up" data-id="${j.id}" title="Move up" ${idx===0 ? "disabled" : ""} style="padding:4px 9px;font-size:13px;flex-shrink:0;">&#9650;</button>
+          <button type="button" class="btn btn-light pr-job-down" data-id="${j.id}" title="Move down" ${idx===unitJobs.length-1 ? "disabled" : ""} style="padding:4px 9px;font-size:13px;flex-shrink:0;">&#9660;</button>
           <button type="button" class="btn btn-light pr-job-photo-toggle" data-id="${j.id}" title="Require a photo when staff save progress on this job" style="padding:4px 10px;font-size:11px;flex-shrink:0;${j.photoRequired ? "background:var(--blue-bg);color:var(--blue);font-weight:700;" : ""}">${j.photoRequired ? "📷 Photo required" : "📷 Add photo requirement"}</button>
           <button type="button" class="btn btn-light pr-job-fields-btn" data-id="${j.id}" title="Extra boxes staff fill in for this job" style="padding:4px 10px;font-size:11px;flex-shrink:0;${(j.customFields||[]).length ? "background:var(--blue-bg);color:var(--blue);font-weight:700;" : ""}">🧾 ${(j.customFields||[]).length ? `Fields (${(j.customFields||[]).length})` : "Add fields"}</button>
           ${prStatusBadge(j.status)}
@@ -9279,6 +9294,33 @@ function prOpenJobsEditor(path){
       }
     });
   }
+  // Rename a job in place (same as renaming main items). Only the job's name
+  // changes - its progress, history and photos stay exactly as they are.
+  box.querySelectorAll(".pr-job-name").forEach(inp=>{
+    inp.addEventListener("change", async ()=>{
+      const id = inp.getAttribute("data-id"), orig = inp.getAttribute("data-orig") || "";
+      const v = inp.value.trim();
+      if(!v){ inp.value = orig; return; }
+      if(v === orig) return;
+      try{ await updateDoc(doc(db, "progressJobs", id), { jobLabel: v }); }
+      catch(err){ console.error(err); inp.value = orig; alert("Could not rename the job. Check your connection and try again."); }
+    });
+  });
+  // Move a job up/down. The whole unit's jobs are renumbered in one batch, so
+  // the order is exact and survives reloads; staff see the same order.
+  async function moveJob(id, dir){
+    const i = unitJobs.findIndex(j=> j.id === id), k = i + dir;
+    if(i < 0 || k < 0 || k >= unitJobs.length) return;
+    const arr = unitJobs.slice(); const mv = arr.splice(i, 1)[0]; arr.splice(k, 0, mv);
+    try{
+      const batch = writeBatch(db);
+      arr.forEach((j, n)=> batch.update(doc(db, "progressJobs", j.id), { order: (n + 1) * 1000 }));
+      await batch.commit();
+    }catch(err){ console.error(err); alert("Could not change the order. Check your connection and try again."); }
+  }
+  box.querySelectorAll(".pr-job-up").forEach(b=> b.addEventListener("click", ()=> moveJob(b.getAttribute("data-id"), -1)));
+  box.querySelectorAll(".pr-job-down").forEach(b=> b.addEventListener("click", ()=> moveJob(b.getAttribute("data-id"), 1)));
+
   const addJobBtn = document.getElementById("prAddJobBtn");
   if(addJobBtn){
     addJobBtn.addEventListener("click", async ()=>{
@@ -9289,6 +9331,7 @@ function prOpenJobsEditor(path){
           projectId: prCurrentProjectId,
           unitPath, unitLabel: labelParts.join(" / "),
           jobLabel: name.trim(), status: "pending",
+          order: Date.now(),
           currentStaff: null, currentNote: null,
           photoRequired: false,
           logs: [],
@@ -9326,32 +9369,42 @@ function prOpenJobsEditor(path){
       }
       const jobsToClone = unitJobs.filter(j=> selectedJobIds.includes(j.id));
       const allUnits = prFlattenTree();
+      const origCopyText = copyConfirmBtn.textContent;
       copyConfirmBtn.disabled = true;
       try{
-        const writes = [];
+        const baseOrder = Date.now();
+        const toWrite = [];
         selectedTargets.forEach(targetUnitPath=>{
           const targetLabel = (allUnits.find(u=> u.unitPath===targetUnitPath)||{}).label || targetUnitPath;
-          jobsToClone.forEach(j=>{
-            writes.push(addDoc(collection(db,"progressJobs"), {
-              projectId: prCurrentProjectId,
-              unitPath: targetUnitPath, unitLabel: targetLabel,
-              jobLabel: j.jobLabel, status: "pending",
-              currentStaff: null, currentNote: null,
-              photoRequired: j.photoRequired || false,
-              customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
-              logs: [],
-              completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
-              createdAt: serverTimestamp(), createdBy: currentUser ? (currentUser.email||null) : null
-            }));
-          });
+          jobsToClone.forEach((j, rank)=> toWrite.push({ targetUnitPath, targetLabel, j, rank }));
         });
-        await Promise.all(writes);
+        const chunks = [];
+        for(let i=0; i<toWrite.length; i+=400) chunks.push(toWrite.slice(i, i+400));
+        prBulkStart();
+        try{
+          await prRunBatches(chunks, (batch, part)=>{
+            part.forEach(({ targetUnitPath, targetLabel, j, rank })=>{
+              batch.set(doc(collection(db,"progressJobs")), {
+                projectId: prCurrentProjectId,
+                unitPath: targetUnitPath, unitLabel: targetLabel,
+                jobLabel: j.jobLabel, status: "pending", order: baseOrder + rank,
+                currentStaff: null, currentNote: null,
+                photoRequired: j.photoRequired || false,
+                customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
+                logs: [],
+                completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
+                createdAt: serverTimestamp(), createdBy: currentUser ? (currentUser.email||null) : null
+              });
+            });
+          }, n=>{ copyConfirmBtn.textContent = `Copying ${n} / ${toWrite.length}...`; });
+        } finally { prBulkEnd(); }
         prCopyPanelOpen = false;
         prCopyTargetIds = new Set();
         alert(`Copied ${jobsToClone.length} job(s) to ${selectedTargets.length} unit(s).`);
       }catch(err){
         console.error(err);
         alert("Could not copy jobs. Check your connection and try again.");
+        copyConfirmBtn.textContent = origCopyText;
         copyConfirmBtn.disabled = false;
       }
     });
