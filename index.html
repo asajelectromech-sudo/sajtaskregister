@@ -6474,6 +6474,9 @@ let prCurrentProjectName = "";
 let prTreeDoc = null;            // { nodes:[ {id,label,children:[...]} , ... ] }
 let prTreeListenerUnsub = null;
 let prJobs = [];                 // progressJobs docs for the open project whose item still exists in the tree
+// Completion Report PDF: tick box "Include full history + photos" (remembered on this device, ticked by default)
+let prPdfIncludeFull = true;
+try{ prPdfIncludeFull = localStorage.getItem("prPdfIncludeFull") !== "0"; }catch(e){}
 let prRemarks = new Map();       // unitPath -> { text, by, at }  (item remarks, writable by any signed-in user)
 let prRemarksUnsub = null;
 let prJobsRaw = [];              // every progressJobs doc of the open project, including leftovers from deleted items
@@ -7896,7 +7899,7 @@ function renderPrReportView(){
         </div>
       </div>
     </div>
-    ${(isAdmin || isAuthorizedStaffVerified) ? `<button class="btn btn-navy" id="prDownloadPdfBtn" style="width:100%;margin:10px 0;">Download PDF Report${anyFilterActive ? ` (filtered)` : ""}</button>${(isAdmin || isAuthorizedStaffVerified) ? `<button class="btn btn-light" id="prDownloadPdfFullBtn" style="width:100%;margin:0 0 10px;">Full history + photos (PDF)${anyFilterActive ? ` (filtered)` : ""}</button>` : ""}` : ""}
+    ${(isAdmin || isAuthorizedStaffVerified) ? `<button class="btn btn-navy" id="prDownloadPdfBtn" style="width:100%;margin:10px 0;">Download PDF Report${anyFilterActive ? ` (filtered)` : ""}</button>${(isAdmin || isAuthorizedStaffVerified) ? `<label style="display:flex;gap:10px;align-items:flex-start;margin:0 2px 12px;cursor:pointer;font-size:13px;line-height:1.35;"><input type="checkbox" id="prPdfIncludeFull" ${prPdfIncludeFull ? "checked" : ""} style="width:19px;height:19px;flex-shrink:0;margin-top:1px;" /><span><b>Include full history + photos</b><br><span class="hint" style="font-size:11.5px;">Adds the detailed register after the tracker pages. Longer to make, bigger file.</span></span></label>` : ""}` : ""}
     <div class="field">
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
@@ -7910,9 +7913,12 @@ function renderPrReportView(){
   if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 200; renderPrReportView(); });
   restorePrReportScroll();
   const pdfBtn = document.getElementById("prDownloadPdfBtn");
-  if(pdfBtn) pdfBtn.addEventListener("click", ()=> prDownloadPdf(false));
-  const pdfFullBtn = document.getElementById("prDownloadPdfFullBtn");
-  if(pdfFullBtn) pdfFullBtn.addEventListener("click", ()=> prDownloadPdf(true));
+  const pdfFullChk = document.getElementById("prPdfIncludeFull");
+  if(pdfFullChk) pdfFullChk.addEventListener("change", ()=>{
+    prPdfIncludeFull = pdfFullChk.checked;
+    try{ localStorage.setItem("prPdfIncludeFull", prPdfIncludeFull ? "1" : "0"); }catch(e){}
+  });
+  if(pdfBtn) pdfBtn.addEventListener("click", ()=> prDownloadPdf(pdfFullChk ? pdfFullChk.checked : prPdfIncludeFull));
   // Tapping a "By item" card jumps straight to that item in Fill Progress —
   // same drill-down the tree browser itself produces — so admin/staff can
   // go from "what's still pending here" straight into acting on it, instead
@@ -8574,8 +8580,8 @@ function prPdfTrackerPages(pdf, jobs, ctx){
 // (scopes the summary the same way, by each job's last-activity date), and
 // the status filter + free-text search (both further narrow just the
 // itemized list, same as on screen).
-// withRegister=false: management pages + tracker pages (default). true: management pages + the full
-// job-by-job register with history and photos.
+// Always: management pages, then the tracker pages. withRegister=true also adds the full
+// job-by-job register with history and photos after the tracker pages.
 async function prDownloadPdf(withRegister){
   if(!isAdmin && !isAuthorizedStaffVerified) return;
   const statusFilterLabel = prReportFilter.size===0 ? "All" : PR_FILTERS.filter(f=> prReportFilter.has(f.key)).map(f=> f.label).join(", ");
@@ -8629,15 +8635,15 @@ async function prDownloadPdf(withRegister){
     scopeNote: [itemFilterLabel ? `Item(s): ${itemFilterLabel}` : "", dateFilterLabel ? `Date filter: ${dateFilterLabel}` : ""].filter(Boolean).join("   |   "),
     from: prReportDateFrom || "", to: prReportDateTo || "",
     order: treeOrderIndex, labels: labelsByPath, remarks: remarkList,
-    footer: withRegister ? "Detailed job register follows after the summary pages." : "Detailed tracker follows after the summary pages."
+    footer: "Detailed tracker pages follow after the summary pages." + (withRegister ? " The full job history and photos follow after the tracker." : "")
   };
   prPdfManagementPages(pdf, scopedJobs, pdfCtx);
+  prPdfTrackerPages(pdf, scopedJobs, { project: pdfCtx.project, generated: pdfCtx.generated, order: treeOrderIndex, labels: labelsByPath, remarks: remarkMap });
   if(!withRegister){
-    prPdfTrackerPages(pdf, scopedJobs, { project: pdfCtx.project, generated: pdfCtx.generated, order: treeOrderIndex, labels: labelsByPath, remarks: remarkMap });
     pdf.save(`SAJ_Progress_Report_${sanitizeForFilename(prCurrentProjectName)}_${fmtDateOnly()}.pdf`);
     return;
   }
-  pdf.addPage();
+  pdf.addPage("a4", "p");   // back to portrait after the landscape tracker pages
   pdf.setFontSize(18);
   pdf.text("SAJ Project Progress Report - Detailed Job Register", margin, y);
   y += 26;
