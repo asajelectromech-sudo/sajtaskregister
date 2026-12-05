@@ -898,6 +898,7 @@
     <div class="hint">Build the location/equipment tree freely — tap "Open" on any item to add sub-items under it (e.g. Building &rarr; Floor &rarr; Unit &rarr; Indoor/Outdoor). Any item, at any depth, can also carry its own job checklist directly — branches don't need to be the same depth as each other.</div>
     <div class="hint" id="prTreeBreadcrumb" style="margin-top:10px;"></div>
     <div id="prTreeEditor"></div>
+    <button class="btn btn-red" id="prCleanupOrphansBtn" style="display:none;width:100%;margin-top:10px;"></button>
     <div class="error-text" id="prCustomizeError"></div>
   </div>
 </div>
@@ -6472,7 +6473,8 @@ let prCurrentProjectId = null;
 let prCurrentProjectName = "";
 let prTreeDoc = null;            // { nodes:[ {id,label,children:[...]} , ... ] }
 let prTreeListenerUnsub = null;
-let prJobs = [];                 // all progressJobs docs for the open project
+let prJobs = [];                 // progressJobs docs for the open project whose item still exists in the tree
+let prJobsRaw = [];              // every progressJobs doc of the open project, including leftovers from deleted items
 let prNotifSelectMode = false;   // true while picking multiple assignment notifications to combine into one downloadable image
 let prNotifSelectedIds = new Set();
 let prJobsListenerUnsub = null;
@@ -6539,6 +6541,79 @@ function prFlattenTree(){
   return prFlattenTreeNodes((prTreeDoc && prTreeDoc.nodes) || []);
 }
 
+// Jobs are separate documents tied to an item by its path. If an item was
+// deleted but its jobs were not (e.g. the old background clean-up failed),
+// those jobs are "orphans": they no longer belong to anything in the tree.
+// Reports, the PDF and notifications only use jobs whose item still exists.
+function prOrphanJobs(){
+  if(!prTreeDoc) return [];
+  const valid = new Set(prFlattenTree().map(u=> u.unitPath));
+  return prJobsRaw.filter(j=> !valid.has(j.unitPath || ""));
+}
+function prRecomputeJobs(){
+  if(!prTreeDoc){ prJobs = prJobsRaw; return; }   // tree not loaded yet - do not hide anything
+  const valid = new Set(prFlattenTree().map(u=> u.unitPath));
+  prJobs = prJobsRaw.filter(j=> valid.has(j.unitPath || ""));
+  prUpdateOrphanBtn();
+}
+function prUpdateOrphanBtn(){
+  const b = document.getElementById("prCleanupOrphansBtn");
+  if(!b) return;
+  const n = prOrphanJobs().length;
+  b.style.display = (isAdmin && n) ? "block" : "none";
+  if(!b.disabled) b.textContent = `Clean up ${n} job(s) left from deleted items`;
+}
+// ---- Rendering control -------------------------------------------------
+// Firestore fires a snapshot for every change. During a big copy/delete that
+// used to rebuild the whole Completion Report after every batch, which is what
+// made those operations (and the report) so slow. Now: (1) renders are merged
+// into one (200 ms), (2) only the tab that is on screen is rebuilt, and (3)
+// while a bulk operation runs, rendering is paused and done once at the end.
+let prRenderTimer = null, prBulkBusy = 0, prRenderDirty = false;
+function prScheduleRender(){
+  if(prBulkBusy > 0){ prRenderDirty = true; return; }
+  if(prRenderTimer) return;
+  prRenderTimer = setTimeout(()=>{
+    prRenderTimer = null;
+    if(prActiveTab === "report") renderPrReportView();
+    else if(prActiveTab === "notif") renderPrNotifView();
+    else renderPrJobsChecklist();
+    if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
+  }, 200);
+}
+function prBulkStart(){ prBulkBusy++; }
+function prBulkEnd(){
+  prBulkBusy = Math.max(0, prBulkBusy - 1);
+  if(prBulkBusy === 0 && prRenderDirty){
+    prRenderDirty = false;
+    renderPrFillView();
+    if(!prJobsEditorPath) renderPrTreeEditor();
+    prScheduleRender();
+  }
+}
+// Runs Firestore batches 4 at a time instead of one after another.
+async function prRunBatches(chunks, fillBatch, onProgress){
+  let done = 0, next = 0;
+  async function worker(){
+    while(next < chunks.length){
+      const i = next++;
+      const batch = writeBatch(db);
+      fillBatch(batch, chunks[i]);
+      await batch.commit();
+      done += chunks[i].length;
+      if(onProgress) onProgress(done);
+    }
+  }
+  await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, worker));
+  return done;
+}
+// Deletes jobs in groups of 400 (Firestore allows 500 per batch); each group is all-or-nothing.
+async function prDeleteJobsBatched(list, onProgress){
+  const chunks = [];
+  for(let i = 0; i < list.length; i += 400) chunks.push(list.slice(i, i + 400));
+  return prRunBatches(chunks, (batch, part)=> part.forEach(j=> batch.delete(doc(db, "progressJobs", j.id))), onProgress);
+}
+
 // ---------- ENTRY POINTS ----------
 function openProgressReport(projectId, projectName){
   if(!canAccessProject(projectId)){
@@ -6567,6 +6642,7 @@ function openProgressReport(projectId, projectName){
   prReportItemPickerOpen = false;
   prReportItemSearch = "";
   prReportSearchTerm = "";
+  prReportShowLimit = 100;
   prNotifSelectMode = false;
   prNotifSelectedIds = new Set();
   startPrListeners();
@@ -6584,13 +6660,19 @@ if(prModalCloseBtn) prModalCloseBtn.addEventListener("click", ()=>{ prCleanupLis
 function startPrListeners(){
   prCleanupListeners();
   prTreeDoc = null;
+  prJobsRaw = [];
   prJobs = [];
 
   prTreeListenerUnsub = onSnapshot(doc(db, "progressTrees", prCurrentProjectId), snap=>{
     const data = snap.exists() ? snap.data() : {};
     prTreeDoc = { nodes: Array.isArray(data.nodes) ? data.nodes : [] };
-    renderPrFillView();
-    if(!prJobsEditorPath) renderPrTreeEditor();
+    prRecomputeJobs();
+    if(prBulkBusy > 0){ prRenderDirty = true; }
+    else{
+      renderPrFillView();
+      if(!prJobsEditorPath) renderPrTreeEditor();
+      prScheduleRender();
+    }
   }, err=> console.error("progressTrees listener:", err));
 
   // Query only this project's jobs directly, instead of downloading every
@@ -6598,11 +6680,9 @@ function startPrListeners(){
   // difference between reading a handful of docs and reading the whole
   // (growing) collection every time a Progress Report is opened.
   prJobsListenerUnsub = onSnapshot(query(collection(db, "progressJobs"), where("projectId","==",prCurrentProjectId)), snap=>{
-    prJobs = snap.docs.map(d=> ({ id: d.id, ...d.data() }));
-    renderPrJobsChecklist();
-    renderPrReportView();
-    if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
-    if(prActiveTab==="notif") renderPrNotifView();
+    prJobsRaw = snap.docs.map(d=> ({ id: d.id, ...d.data() }));
+    prRecomputeJobs();
+    prScheduleRender();
     const notifBadge = document.getElementById("prNotifTabBadge");
     if(notifBadge){
       const n = prNotifCount();
@@ -6620,6 +6700,7 @@ function prSetActiveTab(tab){
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
+  if(tab==="fill") renderPrJobsChecklist();
 }
 $("prTabs").querySelectorAll(".chip").forEach(chip=>{
   chip.addEventListener("click", ()=>{
@@ -7021,7 +7102,7 @@ function prRenderJobCard(j){
 function prRenderLogEntry(jobId, l){
   const label = `${escapeHtml(l.date||"")} &middot; <b>${escapeHtml(l.staffName||"")}</b>${l.savedBy ? ` <span style="color:var(--text-muted);font-weight:400;">(${escapeHtml(l.savedBy)})</span>` : ""}${l.completion ? " (Submitted as completed)" : ""}${l.approved ? " (Approved)" : ""}${l.rejected ? " (Rejected)" : ""}${l.adminClosed ? " (Closed by admin)" : ""}${l.note ? " — "+escapeHtml(l.note) : ""}`;
   const extrasHtml = (Array.isArray(l.extras) && l.extras.length) ? `<div class="meta">${l.extras.map(e=> `${escapeHtml(e.label)}: ${escapeHtml(e.value)}`).join(" &middot; ")}</div>` : "";
-  const photoHtml = l.photo ? `<div style="margin-top:4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.jpg" target="_blank" rel="noopener"><img src="${l.photo}" style="width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
+  const photoHtml = l.photo ? `<div style="margin-top:4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${l.photo}" style="width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
   if(!isAdmin && !hasStaffPermission("progress.edit") && !hasStaffPermission("progress.delete")) return `<div class="detail-row">${label}${extrasHtml}${photoHtml}</div>`;
   return `<div class="detail-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
     <span style="flex:1;">${label}${extrasHtml}${photoHtml}</span>
@@ -7140,32 +7221,80 @@ async function prAssignJob(jobId){
   }catch(err){ console.error(err); alert("Could not assign. Check your connection and try again."); }
 }
 
-// Reads a photo (from the camera or gallery), scales it down to a max
-// dimension of 800px and re-encodes it as JPEG at reduced quality — this is
-// what keeps a photo attached to a job's history down to roughly tens of KB
-// instead of the multi-MB a raw phone photo would be, since these live
-// directly inside the progressJobs document alongside potentially many
-// other log entries.
-function prCompressImageFile(file, maxDim=800, quality=0.55){
+// Reads a photo (camera or gallery), scales it to at most 1200 px on the long
+// side and re-encodes it as WebP (about 30-40% smaller than JPEG at the same
+// look; JPEG is used only where the browser cannot encode WebP). Quality starts
+// high and is lowered only as far as needed to stay near the size target, and
+// never below a floor that keeps the picture clean; if a very detailed photo is
+// still too big at that floor, the picture is made slightly smaller instead of
+// blurrier. The photo lives inside the job document, so every KB saved here
+// makes the project open, copy and delete faster.
+function prLoadImage(src){
   return new Promise((resolve, reject)=>{
-    const reader = new FileReader();
-    reader.onload = ()=>{
-      const img = new Image();
-      img.onload = ()=>{
-        const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.max(1, Math.round(img.width * scale));
-        canvas.height = Math.max(1, Math.round(img.height * scale));
-        const ctx = canvas.getContext("2d");
-        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-        resolve(canvas.toDataURL("image/jpeg", quality));
-      };
-      img.onerror = ()=> reject(new Error("Could not read that image."));
-      img.src = reader.result;
-    };
-    reader.onerror = ()=> reject(new Error("Could not read that file."));
-    reader.readAsDataURL(file);
+    const i = new Image();
+    i.onload = ()=> resolve(i);
+    i.onerror = ()=> reject(new Error("Could not read that image."));
+    i.src = src;
   });
+}
+function prPhotoExt(p){ return String(p || "").startsWith("data:image/webp") ? "webp" : "jpg"; }
+async function prCompressImageFile(file, maxDim=1200){
+  const objUrl = URL.createObjectURL(file);
+  try{
+    const img = await prLoadImage(objUrl);
+    const srcW = img.naturalWidth || img.width, srcH = img.naturalHeight || img.height;
+    const probe = document.createElement("canvas"); probe.width = probe.height = 1;
+    const webp = probe.toDataURL("image/webp").startsWith("data:image/webp");
+    const type = webp ? "image/webp" : "image/jpeg";
+    const startQ = webp ? 0.78 : 0.74, floorQ = webp ? 0.62 : 0.66;
+    const targetBytes = webp ? 70 * 1024 : 90 * 1024;
+    const bytesOf = s=> Math.round((s.length - s.indexOf(",") - 1) * 3 / 4);
+    function render(dim){
+      const scale = Math.min(1, dim / Math.max(srcW, srcH));
+      const c = document.createElement("canvas");
+      c.width = Math.max(1, Math.round(srcW * scale));
+      c.height = Math.max(1, Math.round(srcH * scale));
+      const ctx = c.getContext("2d");
+      ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, c.width, c.height);
+      ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = "high";
+      ctx.drawImage(img, 0, 0, c.width, c.height);
+      return c;
+    }
+    let dim = maxDim, canvas = render(dim), q = startQ, out = canvas.toDataURL(type, q);
+    while(bytesOf(out) > targetBytes && q > floorQ + 0.001){
+      q = Math.max(floorQ, q - 0.04);
+      out = canvas.toDataURL(type, q);
+    }
+    while(bytesOf(out) > targetBytes * 1.35 && dim > 960){
+      dim = Math.max(960, Math.round(dim * 0.88));
+      canvas = render(dim);
+      out = canvas.toDataURL(type, floorQ);
+    }
+    return out;
+  } finally {
+    URL.revokeObjectURL(objUrl);
+  }
+}
+
+// Photos are stored as WebP, which the PDF library cannot embed efficiently, so
+// for the PDF each photo is redrawn once as a small JPEG (480 px is far more
+// than the ~1 inch it is printed at) and keeps its real proportions.
+async function prPreparePdfPhotos(jobs){
+  const map = new Map(), srcs = new Set();
+  jobs.forEach(j=> (j.logs || []).forEach(l=>{ if(l.photo) srcs.add(l.photo); }));
+  for(const src of srcs){
+    try{
+      const img = await prLoadImage(src);
+      const w0 = img.naturalWidth || img.width, h0 = img.naturalHeight || img.height;
+      const s = Math.min(1, 480 / Math.max(w0, h0));
+      const w = Math.max(1, Math.round(w0 * s)), h = Math.max(1, Math.round(h0 * s));
+      const c = document.createElement("canvas"); c.width = w; c.height = h;
+      const ctx = c.getContext("2d"); ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, w, h);
+      ctx.imageSmoothingQuality = "high"; ctx.drawImage(img, 0, 0, w, h);
+      map.set(src, { url: c.toDataURL("image/jpeg", 0.78), w, h });
+    }catch(e){ /* leave it out of the map; the PDF skips a photo it cannot read */ }
+  }
+  return map;
 }
 
 async function prSaveProgress(jobId){
@@ -7437,6 +7566,8 @@ let prReportFilter = new Set(); // empty = All statuses; otherwise a Set of any 
 let prReportItemFilters = new Set(); // empty = All items; otherwise a Set of unitPaths — scopes the report to those items AND all of their sub-items
 let prReportItemPickerOpen = false; // whether the multi-select item checklist is expanded
 let prReportItemSearch = ""; // live filter text typed into the item picker's search box
+let prReportShowLimit = 100;   // how many "By item" cards are drawn; the rest load with "Show more"
+let prReportLastSig = "";
 let prReportDateFrom = ""; // "YYYY-MM-DD" or "" — filters both the on-screen list and the PDF export by each job's last-activity date
 let prReportDateTo = ""; // "YYYY-MM-DD" or ""
 let prReportRatingFilter = 0; // 0 = all ratings; 1-5 = exact rating
@@ -7506,7 +7637,7 @@ function prFilteredJobs(){
 // compact lines the PDF prints — used on screen only while a search is
 // active, so search results show the actual notes/history that matched
 // instead of just a status summary.
-function prJobHistoryHtml(j){
+function prJobHistoryHtml(j, withPhotos){
   if(!Array.isArray(j.logs) || !j.logs.length) return "";
   const entries = j.logs.slice().reverse(); // newest first, matching the History list elsewhere
   const lines = entries.map(l=>{
@@ -7517,7 +7648,7 @@ function prJobHistoryHtml(j){
     if(l.adminClosed) line += " (Closed by admin)";
     if(l.note) line += `: ${l.note}`;
     if(Array.isArray(l.extras) && l.extras.length) line += ` [${l.extras.map(e=> `${e.label}: ${e.value}`).join(" | ")}]`;
-    const photoHtml = l.photo ? `<div style="padding-left:12px;margin:2px 0 4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.jpg" target="_blank" rel="noopener"><img src="${l.photo}" style="width:56px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
+    const photoHtml = (l.photo && !withPhotos) ? `<div class="meta" style="padding-left:12px;">&#128247; Photo attached - open the item to view it</div>` : l.photo ? `<div style="padding-left:12px;margin:2px 0 4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${l.photo}" style="width:56px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
     return `<div class="meta" style="padding-left:12px;">${escapeHtml(line)}</div>${photoHtml}`;
   }).join("");
   return `<div class="meta" style="margin-top:4px;"><b>${escapeHtml(j.jobLabel||"")} history:</b></div>${lines}`;
@@ -7644,14 +7775,20 @@ function renderPrReportView(){
     return `<div class="meta" style="margin-top:4px;"><span style="background:${c.bg};color:${c.color};font-weight:700;padding:1px 7px;border-radius:5px;">${c.label}</span>: ${jobSpans}</div>`;
   }
 
+  // Look jobs up by item once (instead of re-scanning every job for every item),
+  // and draw only the first batch of cards - the rest load with "Show more".
+  const scopedByPath = new Map();
+  scopedJobs.forEach(j=>{ const k = j.unitPath; if(!scopedByPath.has(k)) scopedByPath.set(k, []); scopedByPath.get(k).push(j); });
+  const sig = [[...prReportFilter].join(","), [...prReportItemFilters].join(","), prReportDateFrom, prReportDateTo, prReportRatingFilter, prReportSearchTerm].join("|");
+  if(sig !== prReportLastSig){ prReportLastSig = sig; prReportShowLimit = 100; }
   let completedLocs = 0;
-  const rows = locPaths.map(path=>{
+  locPaths.forEach(path=>{ const a = scopedByPath.get(path) || []; if(a.length && a.every(j=> j.status==="done")) completedLocs++; });
+  const rows = locPaths.slice(0, prReportShowLimit).map(path=>{
     const u = byLoc[path];
-    const allJobsHere = scopedJobs.filter(j=> j.unitPath===path);
+    const allJobsHere = scopedByPath.get(path) || [];
     const total = allJobsHere.length;
     const done = allJobsHere.filter(j=> j.status==="done").length;
     const isComplete = done===total;
-    if(isComplete) completedLocs++;
     const submitted = u.jobs.filter(j=> j.status==="submitted");
     const inProgress = u.jobs.filter(j=> j.status==="in_progress");
     const pending = u.jobs.filter(j=> j.status==="pending");
@@ -7665,7 +7802,7 @@ function renderPrReportView(){
           ${prReportJobGroupHtml("in_progress", inProgress)}
           ${prReportJobGroupHtml("pending", pending)}
           ${prReportFilter.has("done") ? prReportJobGroupHtml("done", doneHere) : ""}
-          ${u.jobs.filter(j=> Array.isArray(j.logs) && j.logs.length).map(prJobHistoryHtml).join("")}
+          ${u.jobs.filter(j=> Array.isArray(j.logs) && j.logs.length).map(j=> prJobHistoryHtml(j, searchActive)).join("")}
         </div>
       </div>`;
   }).join("");
@@ -7690,8 +7827,11 @@ function renderPrReportView(){
     <div class="section-label" style="margin-top:14px;">By item</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
     ${locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
+    ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
   `;
   prReportBindFilterControls(box);
+  const moreBtn = document.getElementById("prReportShowMoreBtn");
+  if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 200; renderPrReportView(); });
   restorePrReportScroll();
   const pdfBtn = document.getElementById("prDownloadPdfBtn");
   if(pdfBtn) pdfBtn.addEventListener("click", prDownloadPdf);
@@ -8163,7 +8303,7 @@ function prPdfManagementPages(pdf, jobs, ctx){
 // (scopes the summary the same way, by each job's last-activity date), and
 // the status filter + free-text search (both further narrow just the
 // itemized list, same as on screen).
-function prDownloadPdf(){
+async function prDownloadPdf(){
   if(!isAdmin && !isAuthorizedStaffVerified) return;
   const statusFilterLabel = prReportFilter.size===0 ? "All" : PR_FILTERS.filter(f=> prReportFilter.has(f.key)).map(f=> f.label).join(", ");
   const ratingFilterLabel = prReportRatingFilter > 0 ? `${prReportRatingFilter}/5 stars` : "All ratings";
@@ -8193,6 +8333,8 @@ function prDownloadPdf(){
   const pendingN = scopedJobs.filter(j=> j.status==="pending").length;
   const pct = n=> totalJobs ? Math.round((n/totalJobs)*100) : 0;
 
+  // Photos are re-drawn once as small JPEGs for the PDF (see prPreparePdfPhotos).
+  const pdfPhotoMap = await prPreparePdfPhotos(scopedJobs);
   const { jsPDF } = window.jspdf;
   const pdf = new jsPDF({unit:"pt",format:"a4"});
   const margin = 40;
@@ -8382,10 +8524,13 @@ function prDownloadPdf(){
           // real standalone record instead of one that's missing the actual
           // evidence whenever a job required a photo.
           if(l.photo){
-            const imgSize = 70;
-            if(y + imgSize > 780){ pdf.addPage(); y = 50; }
-            try{ pdf.addImage(l.photo, "JPEG", margin+32, y, imgSize, imgSize); }catch(e){ /* skip a malformed image rather than fail the whole export */ }
-            y += imgSize + 8;
+            // Keep the photo's real proportions (it used to be squeezed into a square).
+            const pp = pdfPhotoMap.get(l.photo), boxSize = 70;
+            const iw = pp ? (pp.w >= pp.h ? boxSize : boxSize * pp.w / pp.h) : boxSize;
+            const ih = pp ? (pp.w >= pp.h ? boxSize * pp.h / pp.w : boxSize) : boxSize;
+            if(y + ih > 780){ pdf.addPage(); y = 50; }
+            try{ pdf.addImage(pp ? pp.url : l.photo, "JPEG", margin+32, y, iw, ih); }catch(e){ /* skip a malformed image rather than fail the whole export */ }
+            y += ih + 8;
           }
         });
         pdf.setTextColor("#111111");
@@ -8423,6 +8568,28 @@ function prJobMatchesSearch(j, term){
   return terms.some(t=> haystacks.some(h=> h.includes(t)));
 }
 // ---------- CUSTOMIZE (admin only) — free-form tree browser ----------
+$("prCleanupOrphansBtn").addEventListener("click", async ()=>{
+  const orph = prOrphanJobs();
+  if(!orph.length){ prUpdateOrphanBtn(); return; }
+  const withWork = orph.filter(j=> (j.status && j.status !== "pending") || (j.logs || []).length).length;
+  const msg = `Delete ${orph.length} job(s) that belong to items you already deleted? ` +
+    (withWork ? `${withWork} of them have progress recorded, and that history will be lost.` : "None of them has any progress recorded.") +
+    " This cannot be undone.";
+  if(!(await confirmDelete(msg))) return;
+  const btn = $("prCleanupOrphansBtn");
+  btn.disabled = true; btn.textContent = "Cleaning up...";
+  prBulkStart();
+  try{
+    const n = await prDeleteJobsBatched(orph, k=>{ btn.textContent = `Cleaning up ${k} / ${orph.length}...`; });
+    alert(`Removed ${n} job(s) left from deleted items.`);
+  }catch(err){
+    console.error(err);
+    alert("Could not remove all of them. Check your connection and press the button again - it continues where it stopped.");
+  }
+  prBulkEnd();
+  btn.disabled = false; prUpdateOrphanBtn();
+});
+
 $("prCustomizeBtn").addEventListener("click", ()=>{
   if(!isAdmin) return;
   prCustomizeBreadcrumb = [];
@@ -8495,51 +8662,47 @@ async function prRenameNode(id, label){
   await prSaveTree({ nodes });
 }
 
-async function prDeleteNode(id){
-  const nodes = prCloneNodes();
-  const siblings = prGetSiblingsRef(nodes, prCustomizeBreadcrumb);
-  if(!siblings) return;
-  const idx = siblings.findIndex(x=> x.id===id);
-  if(idx===-1) return;
-  siblings.splice(idx,1);
-  await prSaveTree({ nodes });
-  try{
-    const deletedPrefix = [...prCustomizeBreadcrumb, id].join(">");
-    const snap = await getDocs(collection(db,"progressJobs"));
-    const toDelete = snap.docs.filter(d=>{
-      const data = d.data();
-      if(data.projectId !== prCurrentProjectId) return false;
-      const up = data.unitPath || "";
-      return up === deletedPrefix || up.startsWith(deletedPrefix + ">");
-    });
-    await Promise.all(toDelete.map(d=> deleteDoc(doc(db,"progressJobs",d.id))));
-  }catch(err){ console.error("Could not clean up jobs for deleted node:", err); }
-}
+async function prDeleteNode(id){ return prDeleteNodesBulk([id]); }
 
-// Same as prDeleteNode, but for several checked items at once — one tree
-// save instead of one per item, and a single sweep through progressJobs to
-// clean up everything under all of them together.
+// Deletes items AND everything under them. Order matters: the jobs go first,
+// in batches, using the jobs already loaded for this project (no whole-database
+// read). If that fails, the items are left in place so the delete can simply be
+// repeated - nothing is silently left behind. Then the items leave the tree in
+// one save. Returns true when everything was removed.
 async function prDeleteNodesBulk(ids){
-  if(!ids.length) return;
+  if(!ids.length) return true;
   const nodes = prCloneNodes();
   const siblings = prGetSiblingsRef(nodes, prCustomizeBreadcrumb);
-  if(!siblings) return;
+  if(!siblings) return false;
   const idSet = new Set(ids);
   const deletedPrefixes = siblings.filter(n=> idSet.has(n.id)).map(n=> [...prCustomizeBreadcrumb, n.id].join(">"));
-  for(let i=siblings.length-1;i>=0;i--){
-    if(idSet.has(siblings[i].id)) siblings.splice(i,1);
-  }
-  await prSaveTree({ nodes });
+  const toDelete = prJobsRaw.filter(j=>{
+    const up = j.unitPath || "";
+    return deletedPrefixes.some(prefix=> up === prefix || up.startsWith(prefix + ">"));
+  });
+  prBulkStart();
+  const delBtn = document.getElementById("prDeleteSelectedNodesBtn");
   try{
-    const snap = await getDocs(collection(db,"progressJobs"));
-    const toDelete = snap.docs.filter(d=>{
-      const data = d.data();
-      if(data.projectId !== prCurrentProjectId) return false;
-      const up = data.unitPath || "";
-      return deletedPrefixes.some(prefix=> up === prefix || up.startsWith(prefix + ">"));
-    });
-    await Promise.all(toDelete.map(d=> deleteDoc(doc(db,"progressJobs",d.id))));
-  }catch(err){ console.error("Could not clean up jobs for deleted nodes:", err); }
+    await prDeleteJobsBatched(toDelete, n=>{ if(delBtn) delBtn.textContent = `Deleting jobs ${n} / ${toDelete.length}...`; });
+  }catch(err){
+    console.error("Could not delete the jobs under the selected items:", err);
+    alert("Could not delete the jobs under these items, so nothing else was removed. Check your connection and try again.");
+    prBulkEnd();
+    return false;
+  }
+  for(let i = siblings.length - 1; i >= 0; i--){
+    if(idSet.has(siblings[i].id)) siblings.splice(i, 1);
+  }
+  try{
+    await prSaveTree({ nodes });
+  }catch(err){
+    console.error(err);
+    alert("The jobs were deleted but the items could not be removed. Press Delete again.");
+    prBulkEnd();
+    return false;
+  }
+  prBulkEnd();
+  return true;
 }
 
 // ---- Add numbered items (e.g. AHU 1 .. AHU 50) ----
@@ -8645,6 +8808,7 @@ function prCloneNodeFreshMap(n, oldPath, newPath, newLabels, map){
 $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
   if(!prCopyItemsTargets.size){ $("prCopyItemsError").textContent = "Tick at least one place to copy to."; return; }
   $("prCopyItemsGoBtn").disabled = true;
+  prBulkStart();
   try{
     const withJobs = !!$("prCopyItemsWithJobs").checked;
     const nodes = prCloneNodes();
@@ -8676,9 +8840,10 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
       // Written in groups of 400 (Firestore allows 500 per batch) so a big copy
       // never fires thousands of writes at once; each group is all-or-nothing.
       try{
-        for(let i=0; i<jobDocs.length; i+=400){
-          const batch = writeBatch(db);
-          jobDocs.slice(i, i+400).forEach(({m, j})=>{
+        const chunks = [];
+        for(let i=0; i<jobDocs.length; i+=400) chunks.push(jobDocs.slice(i, i+400));
+        jobsCopied = await prRunBatches(chunks, (batch, part)=>{
+          part.forEach(({m, j})=>{
             batch.set(doc(collection(db,"progressJobs")), {
               projectId: prCurrentProjectId,
               unitPath: m.newPath, unitLabel: m.newLabel,
@@ -8691,9 +8856,7 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
               createdAt: serverTimestamp(), createdBy: currentUser ? (currentUser.email||null) : null
             });
           });
-          await batch.commit();
-          jobsCopied += Math.min(400, jobDocs.length - i);
-        }
+        }, n=>{ $("prCopyItemsGoBtn").textContent = `Copying jobs ${n} / ${jobDocs.length}...`; });
       }catch(jerr){
         console.error(jerr);
         jobsFailed = true;
@@ -8712,6 +8875,8 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
     console.error(err);
     $("prCopyItemsError").textContent = "Could not copy. Check your connection and try again.";
   }
+  prBulkEnd();
+  $("prCopyItemsGoBtn").textContent = "Copy";
   $("prCopyItemsGoBtn").disabled = false;
 });
 
@@ -8906,7 +9071,8 @@ function renderPrTreeEditor(){
       if(!(await confirmDelete(`Delete ${ids.length} item(s)${namesPreview} and everything under them (including their own jobs and any sub-items)? This cannot be undone.`))) return;
       deleteSelectedNodesBtn.disabled = true;
       prNodesSelectedIds = new Set();
-      await prDeleteNodesBulk(ids);
+      const ok = await prDeleteNodesBulk(ids);
+      if(!ok) deleteSelectedNodesBtn.disabled = false;
     });
   }
   const copyItemsBtn = document.getElementById("prCopyItemsBtn");
