@@ -1560,9 +1560,10 @@ function unlockApp(){
   updateWorkExportLabel();
   loadProjectFieldLabels();
   loadDailyTaskFieldLabels();
-  startDailyTaskListener();
-  startSnagListener();
-  startWorkListener();
+  // Performance: only the lists of the tab on screen are downloaded at sign-in. The Snag, Service
+  // and Daily report lists carry photos and used to be downloaded in full every time the app opened,
+  // competing with the Progress Report for the connection. Each now starts when its tab is first opened.
+  startListenersForActiveTab();
   startProjectListeners();
   if(TAB_LOG_LABELS[activeTab]) logStaffAction(TAB_LOG_LABELS[activeTab]);
 }
@@ -1612,6 +1613,12 @@ async function logStaffAction(action){
 
 const TAB_LOG_LABELS = { projects: "Project Reports (viewed)", daily: "Daily Task Reports (viewed)", work: "Service Action Reports (viewed)" };
 
+function startListenersForActiveTab(){
+  if(activeTab === "snags") startSnagListener();
+  else if(activeTab === "work") startWorkListener();
+  else if(activeTab === "daily") startDailyTaskListener();
+}
+
 function applyMainTabView(){
   document.querySelectorAll("#mainTabs .tab-btn").forEach(b=> b.classList.toggle("active", b.getAttribute("data-tab")===activeTab));
   $("snagsView").style.display = activeTab === "snags" ? "block" : "none";
@@ -1645,6 +1652,7 @@ function applyMainTabView(){
 document.querySelectorAll("#mainTabs .tab-btn").forEach(btn=>{
   btn.addEventListener("click", ()=>{
     activeTab = btn.getAttribute("data-tab");
+    startListenersForActiveTab();
     applyMainTabView();
     if(TAB_LOG_LABELS[activeTab]) logStaffAction(TAB_LOG_LABELS[activeTab]);
   });
@@ -4536,18 +4544,32 @@ $("saveDailyTaskBtn").addEventListener("click",async()=>{
 });
 
 // ---------- PROJECT REPORTS ----------
+// Four live listeners feed the project list; each used to redraw it on its own at start-up.
+// Redraws are now merged into one.
+let projectListRenderTimer = null;
+function scheduleProjectListRender(){
+  if(projectListRenderTimer) return;
+  projectListRenderTimer = setTimeout(()=>{ projectListRenderTimer = null; renderProjectList(); }, 150);
+}
+
 function startProjectListeners(){
   if(projectListenerStarted) return;
   projectListenerStarted = true;
   const pq = query(collection(db, "projects"), orderBy("createdAt", "desc"));
   onSnapshot(pq, snap=>{
     allProjects = snap.docs.map(d=>({id:d.id, ...d.data()}));
-    renderProjectList();
-  }, err=>console.error("Project listener:", err));
+    $("syncDot").classList.remove("off");
+    $("syncText").textContent = "Live";
+    scheduleProjectListRender();
+  }, err=>{
+    console.error("Project listener:", err);
+    $("syncDot").classList.add("off");
+    $("syncText").textContent = `Offline (${err.code || err.message || "unknown error"})`;
+  });
   const tq = query(collection(db, "projecttasks"), orderBy("createdAt", "desc"));
   onSnapshot(tq, snap=>{
     allProjectTasks = snap.docs.map(d=>({id:d.id, ...d.data()}));
-    renderProjectList();
+    scheduleProjectListRender();
     renderCurrentProjectTasks();
   }, err=>console.error("Project task listener:", err));
   // Always-on, project-wide — powers the "awaiting approval" notification
@@ -4556,7 +4578,7 @@ function startProjectListeners(){
   const sq = query(collection(db, "progressJobs"), where("status", "==", "submitted"));
   onSnapshot(sq, snap=>{
     allSubmittedProgressJobs = snap.docs.map(d=>({id:d.id, ...d.data()}));
-    renderProjectList();
+    scheduleProjectListRender();
     if(document.getElementById("prModal") && document.getElementById("prModal").classList.contains("show")){
       if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
     }
@@ -4572,7 +4594,7 @@ function startProjectListeners(){
   const aq = query(collection(db, "progressJobs"), where("assignedStaff", "!=", null));
   onSnapshot(aq, snap=>{
     allAssignedProgressJobs = snap.docs.map(d=>({id:d.id, ...d.data()})).filter(j=> !!j.assignedStaff && (j.status==="pending" || j.status==="in_progress"));
-    renderProjectList();
+    scheduleProjectListRender();
     if(document.getElementById("projectTasksModal") && document.getElementById("projectTasksModal").classList.contains("show")){
       renderProjectTasksAssignedBanner();
     }
@@ -6500,6 +6522,7 @@ function prPdfFinish(pdf, hasMgmt){
     pdf.text(`Page ${i} of ${n}`, w - 40, h - 14, { align: "right" });
   }
 }
+let prLoadT0 = 0, prLoadInfo = null;   // admin-only "Loaded N jobs in X s" line in the Completion Report
 let prRemarks = new Map();       // unitPath -> { text, by, at }  (item remarks, writable by any signed-in user)
 let prRemarksUnsub = null;
 let prJobsRaw = [];              // every progressJobs doc of the open project, including leftovers from deleted items
@@ -6722,6 +6745,7 @@ function startPrListeners(){
   prJobsRaw = [];
   prJobs = [];
   prRemarks = new Map();
+  prLoadT0 = performance.now(); prLoadInfo = null;
 
   prRemarksUnsub = onSnapshot(query(collection(db, "progressRemarks"), where("projectId","==",prCurrentProjectId)), snap=>{
     const m = new Map();
@@ -6750,6 +6774,10 @@ function startPrListeners(){
   // (growing) collection every time a Progress Report is opened.
   prJobsListenerUnsub = onSnapshot(query(collection(db, "progressJobs"), where("projectId","==",prCurrentProjectId)), snap=>{
     prJobsRaw = snap.docs.map(d=> ({ id: d.id, ...d.data() }));
+    if(!prLoadInfo){
+      let bytes = 0; try{ bytes = JSON.stringify(prJobsRaw).length; }catch(e){}
+      prLoadInfo = { n: prJobsRaw.length, kb: Math.round(bytes / 1024), s: ((performance.now() - prLoadT0) / 1000).toFixed(1), cache: !!(snap.metadata && snap.metadata.fromCache) };
+    }
     prRecomputeJobs();
     prScheduleRender();
     const notifBadge = document.getElementById("prNotifTabBadge");
@@ -7930,6 +7958,7 @@ function renderPrReportView(){
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
     ${locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
     ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
+    ${(isAdmin && prLoadInfo) ? `<div class="meta" style="margin:8px 0;text-align:center;">Loaded ${prLoadInfo.n} job(s) (about ${prLoadInfo.kb} KB) in ${prLoadInfo.s} s${prLoadInfo.cache ? " (from this device)" : ""}</div>` : ""}
   `;
   prReportBindFilterControls(box);
   const moreBtn = document.getElementById("prReportShowMoreBtn");
