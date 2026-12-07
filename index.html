@@ -6522,7 +6522,7 @@ function prPdfFinish(pdf, hasMgmt){
     pdf.text(`Page ${i} of ${n}`, w - 40, h - 14, { align: "right" });
   }
 }
-let prLoadT0 = 0, prLoadInfo = null;   // admin-only "Loaded N jobs in X s" line in the Completion Report
+let prLoadT0 = 0, prLoadInfo = null, prTreeSecs = null, prLastDrawMs = null;   // admin-only timing line (Fill Progress + Completion Report)
 let prRemarks = new Map();       // unitPath -> { text, by, at }  (item remarks, writable by any signed-in user)
 let prRemarksUnsub = null;
 let prJobsRaw = [];              // every progressJobs doc of the open project, including leftovers from deleted items
@@ -6644,6 +6644,29 @@ async function prSaveRemark(unitPath, text){
   });
 }
 
+// Admin-only line under Fill Progress and the Completion Report showing where the opening time goes.
+function prTimingHtml(){
+  if(!isAdmin) return "";
+  const parts = [];
+  if(prTreeSecs !== null) parts.push(`item list ${prTreeSecs} s`);
+  parts.push(prLoadInfo ? `${prLoadInfo.n} job(s), about ${prLoadInfo.kb} KB, arrived ${prLoadInfo.s} s after opening` : "jobs still loading...");
+  if(prLastDrawMs !== null) parts.push(`screen drawn in ${prLastDrawMs} ms`);
+  return `Timing: ${parts.join(" - ")}`;
+}
+function prUpdateTimingLine(){
+  const el = document.getElementById("prTimingLine");
+  if(el) el.textContent = prTimingHtml();
+}
+
+function renderPrReportView(){
+  const t0 = performance.now();
+  try{ renderPrReportViewInner(); } finally { prLastDrawMs = Math.round(performance.now() - t0); prUpdateTimingLine(); }
+}
+function renderPrFillView(){
+  const t0 = performance.now();
+  try{ renderPrFillViewInner(); } finally { prLastDrawMs = Math.round(performance.now() - t0); prUpdateTimingLine(); }
+}
+
 // ---- Rendering control -------------------------------------------------
 // Firestore fires a snapshot for every change. During a big copy/delete that
 // used to rebuild the whole Completion Report after every batch, which is what
@@ -6723,7 +6746,7 @@ function openProgressReport(projectId, projectName){
   prReportItemPickerOpen = false;
   prReportItemSearch = "";
   prReportSearchTerm = "";
-  prReportShowLimit = 100;
+  prReportShowLimit = 40;
   prNotifSelectMode = false;
   prNotifSelectedIds = new Set();
   startPrListeners();
@@ -6745,7 +6768,7 @@ function startPrListeners(){
   prJobsRaw = [];
   prJobs = [];
   prRemarks = new Map();
-  prLoadT0 = performance.now(); prLoadInfo = null;
+  prLoadT0 = performance.now(); prLoadInfo = null; prTreeSecs = null; prLastDrawMs = null;
 
   prRemarksUnsub = onSnapshot(query(collection(db, "progressRemarks"), where("projectId","==",prCurrentProjectId)), snap=>{
     const m = new Map();
@@ -6759,6 +6782,7 @@ function startPrListeners(){
   prTreeListenerUnsub = onSnapshot(doc(db, "progressTrees", prCurrentProjectId), snap=>{
     const data = snap.exists() ? snap.data() : {};
     prTreeDoc = { nodes: Array.isArray(data.nodes) ? data.nodes : [] };
+    if(prTreeSecs === null) prTreeSecs = ((performance.now() - prLoadT0) / 1000).toFixed(1);
     prRecomputeJobs();
     if(prBulkBusy > 0){ prRenderDirty = true; }
     else{
@@ -6774,9 +6798,11 @@ function startPrListeners(){
   // (growing) collection every time a Progress Report is opened.
   prJobsListenerUnsub = onSnapshot(query(collection(db, "progressJobs"), where("projectId","==",prCurrentProjectId)), snap=>{
     prJobsRaw = snap.docs.map(d=> ({ id: d.id, ...d.data() }));
-    if(!prLoadInfo){
+    // Only the first answer from the SERVER counts. (The first, instant answer can come from this
+    // phone's memory and hold just a job or two - that is not the real load.)
+    if(!prLoadInfo && !(snap.metadata && snap.metadata.fromCache)){
       let bytes = 0; try{ bytes = JSON.stringify(prJobsRaw).length; }catch(e){}
-      prLoadInfo = { n: prJobsRaw.length, kb: Math.round(bytes / 1024), s: ((performance.now() - prLoadT0) / 1000).toFixed(1), cache: !!(snap.metadata && snap.metadata.fromCache) };
+      prLoadInfo = { n: prJobsRaw.length, kb: Math.round(bytes / 1024), s: ((performance.now() - prLoadT0) / 1000).toFixed(1) };
     }
     prRecomputeJobs();
     prScheduleRender();
@@ -6813,7 +6839,7 @@ $("prTabs").querySelectorAll(".chip").forEach(chip=>{
 });
 
 // ---------- FILL PROGRESS TAB (tap-through location browser) ----------
-function renderPrFillView(){
+function renderPrFillViewInner(){
   if(!prTreeDoc) return;
   const box = $("prFillView");
   const rootNodes = prTreeDoc.nodes || [];
@@ -6856,6 +6882,7 @@ function renderPrFillView(){
   }
 
   html += `<div id="prJobsChecklist"></div>`;
+  if(isAdmin) html += `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>`;
   // keep what is being typed in the remark box if a live update redraws the screen
   const oldRm = document.getElementById("prItemRemarkInput");
   const keepRm = (oldRm && document.activeElement === oldRm) ? { v: oldRm.value, s: oldRm.selectionStart } : null;
@@ -7696,7 +7723,7 @@ let prReportFilter = new Set(); // empty = All statuses; otherwise a Set of any 
 let prReportItemFilters = new Set(); // empty = All items; otherwise a Set of unitPaths — scopes the report to those items AND all of their sub-items
 let prReportItemPickerOpen = false; // whether the multi-select item checklist is expanded
 let prReportItemSearch = ""; // live filter text typed into the item picker's search box
-let prReportShowLimit = 100;   // how many "By item" cards are drawn; the rest load with "Show more"
+let prReportShowLimit = 40;   // how many "By item" cards are drawn; the rest load with "Show more"
 let prReportLastSig = "";
 let prReportDateFrom = ""; // "YYYY-MM-DD" or "" — filters both the on-screen list and the PDF export by each job's last-activity date
 let prReportDateTo = ""; // "YYYY-MM-DD" or ""
@@ -7784,7 +7811,7 @@ function prJobHistoryHtml(j, withPhotos){
   return `<div class="meta" style="margin-top:4px;"><b>${escapeHtml(j.jobLabel||"")} history:</b></div>${lines}`;
 }
 
-function renderPrReportView(){
+function renderPrReportViewInner(){
   const box = $("prReportView");
   if(!box || !prTreeDoc) return;
   // Every control in this view (item checkboxes, dates, rating, status
@@ -7910,7 +7937,7 @@ function renderPrReportView(){
   const scopedByPath = new Map();
   scopedJobs.forEach(j=>{ const k = j.unitPath; if(!scopedByPath.has(k)) scopedByPath.set(k, []); scopedByPath.get(k).push(j); });
   const sig = [[...prReportFilter].join(","), [...prReportItemFilters].join(","), prReportDateFrom, prReportDateTo, prReportRatingFilter, prReportSearchTerm].join("|");
-  if(sig !== prReportLastSig){ prReportLastSig = sig; prReportShowLimit = 100; }
+  if(sig !== prReportLastSig){ prReportLastSig = sig; prReportShowLimit = 40; }
   let completedLocs = 0;
   locPaths.forEach(path=>{ const a = scopedByPath.get(path) || []; if(a.length && a.every(j=> j.status==="done")) completedLocs++; });
   const rows = locPaths.slice(0, prReportShowLimit).map(path=>{
@@ -7958,11 +7985,11 @@ function renderPrReportView(){
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
     ${locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
     ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
-    ${(isAdmin && prLoadInfo) ? `<div class="meta" style="margin:8px 0;text-align:center;">Loaded ${prLoadInfo.n} job(s) (about ${prLoadInfo.kb} KB) in ${prLoadInfo.s} s${prLoadInfo.cache ? " (from this device)" : ""}</div>` : ""}
+    ${isAdmin ? `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>` : ""}
   `;
   prReportBindFilterControls(box);
   const moreBtn = document.getElementById("prReportShowMoreBtn");
-  if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 200; renderPrReportView(); });
+  if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 100; renderPrReportView(); });
   restorePrReportScroll();
   const pdfBtn = document.getElementById("prDownloadPdfBtn");
   document.querySelectorAll(".pr-pdf-sec").forEach(cb=> cb.addEventListener("change", ()=>{
