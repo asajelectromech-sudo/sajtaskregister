@@ -4,8 +4,6 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
 <title>SAJ Task Register</title>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <style>
   :root{
     --navy:#123354;
@@ -1397,7 +1395,38 @@ function downloadAssignmentsImage(items, { heading, dateLabel } = {}){
 // ---------- Shared Excel (.xlsx) export helper ----------
 // sheets: [{ name, rows: [[cell, cell, ...], ...] }, ...] — first row of
 // each is treated as the header. Used by every report type's Excel export.
-function downloadExcel(filename, sheets){
+// The PDF (jsPDF) and Excel (SheetJS, ~900 KB) libraries are only needed when someone exports.
+// They used to be downloaded and run before the page could even start; now they load on first use
+// (jsPDF is also fetched quietly a few seconds after sign-in, so the first PDF is not delayed).
+const _libLoads = {};
+function loadScriptOnce(url){
+  if(!_libLoads[url]){
+    _libLoads[url] = new Promise((resolve, reject)=>{
+      const s = document.createElement("script");
+      s.src = url; s.onload = ()=> resolve();
+      s.onerror = ()=>{ delete _libLoads[url]; s.remove(); reject(new Error("Could not load " + url)); };
+      document.head.appendChild(s);
+    });
+  }
+  return _libLoads[url];
+}
+async function ensureJsPdf(){
+  if(!window.jspdf) await loadScriptOnce("https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js");
+}
+async function ensureXlsx(){
+  if(!window.XLSX) await loadScriptOnce("https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js");
+}
+async function jsPdfReady(){
+  try{ await ensureJsPdf(); return true; }
+  catch(e){ console.error(e); alert("Could not load the PDF tool. Check your connection and try again."); return false; }
+}
+async function xlsxReady(){
+  try{ await ensureXlsx(); return true; }
+  catch(e){ console.error(e); alert("Could not load the Excel tool. Check your connection and try again."); return false; }
+}
+
+async function downloadExcel(filename, sheets){
+  if(!(await xlsxReady())) return;
   const wb = XLSX.utils.book_new();
   (sheets||[]).forEach(sheet=>{
     const ws = XLSX.utils.aoa_to_sheet(sheet.rows||[[]]);
@@ -1565,6 +1594,7 @@ function unlockApp(){
   // competing with the Progress Report for the connection. Each now starts when its tab is first opened.
   startListenersForActiveTab();
   startProjectListeners();
+  setTimeout(()=>{ ensureJsPdf().catch(()=>{}); }, 6000);
   if(TAB_LOG_LABELS[activeTab]) logStaffAction(TAB_LOG_LABELS[activeTab]);
 }
 
@@ -3692,7 +3722,8 @@ function openNewSnagFlow(prefillName){
   showModal("newSnagModal");
 }
 
-function downloadProjectPdf(projectId, taskIdsFilter){
+async function downloadProjectPdf(projectId, taskIdsFilter){
+  if(!(await jsPdfReady())) return;
   if(!isAdmin && !isAuthorizedStaffVerified) return;
   const p=allProjects.find(x=>x.id===projectId);
   if(!p) return;
@@ -3881,6 +3912,7 @@ function prJobStatusLabel(j){
     : "Pending";
 }
 async function downloadFullProjectReport(projectId, btn){
+  if(!(await jsPdfReady())) return;
   const p = allProjects.find(x=>x.id===projectId);
   if(!p) return;
   if(btn) btn.disabled = true;
@@ -4394,7 +4426,8 @@ async function saveDailyReview(decision){
   catch(err){console.error(err);$("dailyReviewError").textContent="Could not save the review. Check your connection and try again.";}
 }
 
-function generateDailyTaskPdf(items){
+async function generateDailyTaskPdf(items){
+  if(!(await jsPdfReady())) return;
   if(!(isAdmin || hasStaffPermission("daily.export")) || !items.length) return;
   const {jsPDF}=window.jspdf; const pdf=new jsPDF({unit:"pt",format:"a4"});
   const pageH=842, margin=40, width=515; let y=50;
@@ -6277,7 +6310,8 @@ $("pdfGenerateBtn").addEventListener("click", ()=>{
   hideModal("exportModal");
 });
 
-function generateSnagPdf(items, siteFilterValue, fromValue, toValue){
+async function generateSnagPdf(items, siteFilterValue, fromValue, toValue){
+  if(!(await jsPdfReady())) return;
   const { jsPDF } = window.jspdf;
   const pdf = new jsPDF({ unit: "pt", format: "a4" });
   const pageH = 842, marginL = 40, marginR = 555;
@@ -6395,7 +6429,8 @@ $("workPdfGenerateBtn").addEventListener("click", ()=>{
   hideModal("workExportModal");
 });
 
-function generateWorkPdf(items, siteFilterValue, fromValue, toValue){
+async function generateWorkPdf(items, siteFilterValue, fromValue, toValue){
+  if(!(await jsPdfReady())) return;
   const { jsPDF } = window.jspdf;
   const pdf = new jsPDF({ unit: "pt", format: "a4" });
   const pageH = 842, marginL = 40, marginR = 555;
@@ -8663,6 +8698,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
 // Builds the PDF from the sections ticked in the report screen, always in this order:
 // management summary, stage analysis, staff performance, detailed tracker, detailed job register.
 async function prDownloadPdf(sections){
+  if(!(await jsPdfReady())) return;
   const S = sections || { summary: true, stage: true, staff: true, tracker: true, register: true };
   const withRegister = !!S.register;
   if(!isAdmin && !isAuthorizedStaffVerified) return;
