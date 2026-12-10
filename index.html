@@ -1745,7 +1745,7 @@ function renderAuthBox(){
   }
 }
 
-function normalizeProjectColumns(raw){
+function normalizeProjectColumns(raw, trusted){
   const defaults = [
     {key:"taskName", label:"Task", required:true, filledBy:"admin"},
     {key:"location", label:"Location / Building", required:true, filledBy:"admin"},
@@ -1753,6 +1753,17 @@ function normalizeProjectColumns(raw){
     {key:"staffName", label:"Staff Name", required:true, filledBy:"admin"},
     {key:"task", label:"Job Details", required:false, filledBy:"staff"}
   ];
+  // A configuration saved by this version (columnsVersion 2) is taken exactly as saved: a column the
+  // admin deleted stays deleted, and nothing is added back. The automatic extras below are only for
+  // older configurations that were saved before columns could be freely edited.
+  if(trusted && Array.isArray(raw)){
+    return raw.map((c,i)=>({
+      key: String(c.key || `col_${Date.now()}_${i}`),
+      label: String(c.label || `Column ${i+1}`),
+      required: !!c.required,
+      filledBy: c.filledBy === "staff" ? "staff" : "admin"
+    }));
+  }
   if(!Array.isArray(raw) || raw.length===0) return defaults;
   const cols = raw.map((c,i)=>({
     key: String(c.key || `col_${Date.now()}_${i}`),
@@ -1772,13 +1783,21 @@ function normalizeProjectColumns(raw){
   return cols;
 }
 
+// A task counts as "assigned by the admin" when the Task column has a value OR when it was created
+// through the admin Assign Task form (only that form records createdByName). The second test matters
+// when the admin leaves the Task column empty or has removed it: staff still get their fill-in option.
+function ptIsAdminAssigned(t, taskNameCol){
+  if(taskNameCol && String(getProjectTaskValue(t, taskNameCol) || "").trim()) return true;
+  return !!(t && t.createdByName);
+}
+
 async function loadProjectFieldLabels(){
   try{
     const snap = await getDoc(doc(db, "settings", "projectTaskLabels"));
     if(snap.exists()){
       const d = snap.data();
       if(Array.isArray(d.columns)){
-        projectColumns = normalizeProjectColumns(d.columns);
+        projectColumns = normalizeProjectColumns(d.columns, d.columnsVersion === 2);
       }else{
         // Migrate the older four-name settings automatically.
         projectColumns = normalizeProjectColumns([
@@ -1864,12 +1883,19 @@ function applyProjectFieldLabels(){
 }
 
 $("saveAppSettingsBtn").addEventListener("click", async ()=>{
-  projectColumns=normalizeProjectColumns(projectColumns).filter(c=>String(c.label||"").trim());
+  projectColumns=projectColumns.filter(c=>String(c.label||"").trim());
   projectColumns.forEach(c=>c.label=String(c.label).trim());
   $("appSettingsError").textContent = "";
+  if(!projectColumns.length){ $("appSettingsError").textContent = "Keep at least one Project Report column."; return; }
   $("saveAppSettingsBtn").disabled = true;
   try{
-    await setDoc(doc(db, "settings", "projectTaskLabels"), { columns: projectColumns }, { merge: true });
+    // staffFillKeys / allColumnKeys let the database rules follow whatever columns are set up here
+    // (which fields staff may fill in, and which a rejected task may be corrected on).
+    await setDoc(doc(db, "settings", "projectTaskLabels"), {
+      columns: projectColumns, columnsVersion: 2,
+      staffFillKeys: projectColumns.filter(c=> c.filledBy === "staff").map(c=> c.key),
+      allColumnKeys: projectColumns.map(c=> c.key)
+    }, { merge: true });
     await setDoc(doc(db, "settings", "dailyTaskReportLabels"), { columns: dailyTaskColumns }, { merge: true });
     renderProjectColumnsSettings();
     applyProjectFieldLabels();
@@ -4676,7 +4702,7 @@ function renderTaskNotificationsBanner(){
     if(!String(title).trim() && projectColumns[0]) title = getProjectTaskValue(t,projectColumns[0]);
     const staffCols=projectColumns.filter(c=>c.filledBy==="staff");
     const hasStaffValue=staffCols.some(c=>String(getProjectTaskValue(t,c)||"").trim());
-    const assignedByAdmin=taskNameCol && String(getProjectTaskValue(t,taskNameCol)||"").trim();
+    const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
     const isRejected = t.status === "rejected";
     const isNew = !!(staffCols.length && assignedByAdmin && !hasStaffValue && !isRejected);
     if(!isNew && !isRejected) return;
@@ -5133,7 +5159,7 @@ function renderCurrentProjectTasks(){
     // only appears on a task the admin assigned that isn't filled in yet.
     // This is about doing the WORK on a task, so it's shown to any non-admin
     // (including a verified staff member) the same way.
-    const assignedByAdmin=taskNameCol && String(getProjectTaskValue(t,taskNameCol)||"").trim();
+    const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
     const showAddJobDetails=!isAdmin && staffCols.length && (t.status==="rejected" || (assignedByAdmin && !hasStaffValue));
     // A task admin assigned isn't ready for review until staff has actually
     // filled in Job Details — until then there's nothing to Approve/Reject.
@@ -5540,7 +5566,7 @@ function openFillJobDetails(id){
   const cols=projectColumns.filter(c=>c.filledBy==="staff");
   if(!cols.length) return;
   const taskNameCol=projectColumns.find(c=>c.key==="taskName");
-  const assignedByAdmin=taskNameCol && String(getProjectTaskValue(t,taskNameCol)||"").trim();
+  const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
   const hasStaffValue=cols.some(c=>String(getProjectTaskValue(t,c)||"").trim());
   const isRejected = t.status === "rejected";
   if(!isRejected){
