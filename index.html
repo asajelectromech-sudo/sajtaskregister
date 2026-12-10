@@ -617,7 +617,7 @@
     <div class="modal-actions" style="margin-top:8px;">
       <button class="btn btn-light" id="addProjectColumnBtn" style="width:100%;">+ Add Column</button>
     </div>
-    <div class="hint">Add, rename, reorder, or delete Project Report columns. Required columns are checked when a task is saved.</div>
+    <div class="hint">Add, rename, reorder, or delete any column, then press Save. For each column, tick who gets it on their form. The first column is used as the task heading. A column with no ticks is not on any form. Required is checked only on forms where the column appears.</div>
     <div class="section-label" style="margin-top:16px;">Daily Task Report fields</div>
     <div id="dailyColumnsSettings"></div>
     <div class="modal-actions" style="margin-top:8px;">
@@ -1046,21 +1046,19 @@ let archiveSearchQuery = ""; // keyword filter, Archived view only
 let archiveSearchDate = ""; // "yyyy-mm-dd" or "" for any date, Archived view only
 let ratingTaskId = null;
 let selectedTaskRating = 0;
-// Each column has a "filledBy" of "admin" or "staff". Admin fills in the
-// assignment fields (Task / Location / Unit Number / Staff Name) when
-// assigning work; the assigned staff member fills in "Job Details" (key
-// "task", kept for backward compatibility with existing records) from
-// their own (signed-out / non-admin) view of the project.
+// Project Report task columns are fully controlled by the admin (App settings). Each column has:
+//   showAdmin   - appears on the Assign Task / Edit Task form (admin and admin-approved staff)
+//   showStaff   - staff fill it in on a task already assigned to them
+//   showUser    - appears when a normal user adds a new task (+ > Add Task)
+//   isStaffName - optional: this column holds the assigned staff member's name
+// The five below are only the starting set. The admin can delete any of them.
 let projectColumns = [
-  {key:"taskName", label:"Task", required:true, filledBy:"admin"},
-  {key:"location", label:"Location / Building", required:true, filledBy:"admin"},
-  {key:"unitNumber", label:"Unit Number", required:true, filledBy:"admin"},
-  {key:"staffName", label:"Staff Name", required:true, filledBy:"admin"},
-  {key:"task", label:"Job Details", required:false, filledBy:"staff"}
+  {key:"taskName", label:"Task", required:true, showAdmin:true, showStaff:false, showUser:false, isStaffName:false},
+  {key:"location", label:"Location / Building", required:true, showAdmin:true, showStaff:false, showUser:true, isStaffName:false},
+  {key:"unitNumber", label:"Unit Number", required:true, showAdmin:true, showStaff:false, showUser:true, isStaffName:false},
+  {key:"staffName", label:"Staff Name", required:true, showAdmin:true, showStaff:false, showUser:true, isStaffName:true},
+  {key:"task", label:"Job Details", required:false, showAdmin:false, showStaff:true, showUser:true, isStaffName:false}
 ];
-
-// Daily Task Reports — admin-defined form fields. By default all fields are
-// filled by staff, while the admin controls the field names/order/required flag.
 let dailyTaskColumns = [
   {key:"task", label:"Task", required:true, filledBy:"staff"},
   {key:"location", label:"Location / Building", required:true, filledBy:"staff"},
@@ -1745,50 +1743,73 @@ function renderAuthBox(){
   }
 }
 
-function normalizeProjectColumns(raw, trusted){
-  const defaults = [
-    {key:"taskName", label:"Task", required:true, filledBy:"admin"},
-    {key:"location", label:"Location / Building", required:true, filledBy:"admin"},
-    {key:"unitNumber", label:"Unit Number", required:true, filledBy:"admin"},
-    {key:"staffName", label:"Staff Name", required:true, filledBy:"admin"},
-    {key:"task", label:"Job Details", required:false, filledBy:"staff"}
-  ];
-  // A configuration saved by this version (columnsVersion 2) is taken exactly as saved: a column the
-  // admin deleted stays deleted, and nothing is added back. The automatic extras below are only for
-  // older configurations that were saved before columns could be freely edited.
-  if(trusted && Array.isArray(raw)){
+// Converts a column saved by an older version ("filledBy" admin/staff) to the three visibility
+// switches, keeping exactly the forms it used to appear on.
+function upgradeProjectColumn(c, i){
+  const key = String(c.key || `col_${Date.now()}_${i}`);
+  const staffFilled = c.filledBy === "staff";
+  return {
+    key,
+    label: String(c.label || `Column ${i+1}`),
+    required: !!c.required,
+    showAdmin: !staffFilled,
+    showStaff: staffFilled,
+    showUser: key !== "taskName",
+    isStaffName: key === "staffName"
+  };
+}
+
+function normalizeProjectColumns(raw, version){
+  if(!Array.isArray(raw)) return projectColumns;
+  // Version 3: taken exactly as saved. Nothing the admin deleted is ever added back.
+  if(version === 3){
     return raw.map((c,i)=>({
       key: String(c.key || `col_${Date.now()}_${i}`),
       label: String(c.label || `Column ${i+1}`),
       required: !!c.required,
-      filledBy: c.filledBy === "staff" ? "staff" : "admin"
+      showAdmin: !!c.showAdmin,
+      showStaff: !!c.showStaff,
+      showUser: !!c.showUser,
+      isStaffName: !!c.isStaffName
     }));
   }
-  if(!Array.isArray(raw) || raw.length===0) return defaults;
-  const cols = raw.map((c,i)=>({
-    key: String(c.key || `col_${Date.now()}_${i}`),
-    label: String(c.label || `Column ${i+1}`),
-    required: !!c.required,
-    // Legacy configs (saved before the admin/staff split existed) don't have
-    // a filledBy value yet. The "task" key was historically used as the
-    // free-text job-details field filled in by staff, so keep it staff-filled
-    // even for those older configs; everything else defaults to admin.
-    filledBy: c.key === "task" ? "staff" : (c.filledBy === "staff" ? "staff" : "admin")
-  }));
-  // Older configs won't have a distinct "Task" (assignment) column — add one
-  // so admins have a field to describe what's being assigned.
+  if(version === 2) return raw.map(upgradeProjectColumn);
+  if(!raw.length) return projectColumns;
+  // Oldest configurations had no admin/staff split.
+  const cols = raw.map((c,i)=>upgradeProjectColumn(c.key === "task" ? {...c, filledBy:"staff"} : c, i));
   if(!cols.some(c=>c.key==="taskName")){
-    cols.unshift({key:"taskName", label:"Task", required:true, filledBy:"admin"});
+    cols.unshift(upgradeProjectColumn({key:"taskName", label:"Task", required:true}, 0));
   }
   return cols;
 }
 
-// A task counts as "assigned by the admin" when the Task column has a value OR when it was created
-// through the admin Assign Task form (only that form records createdByName). The second test matters
-// when the admin leaves the Task column empty or has removed it: staff still get their fill-in option.
-function ptIsAdminAssigned(t, taskNameCol){
-  if(taskNameCol && String(getProjectTaskValue(t, taskNameCol) || "").trim()) return true;
-  return !!(t && t.createdByName);
+// The column the admin marked as holding the staff member's name (may be none).
+function projectStaffNameColumn(){ return projectColumns.find(c=>c.isStaffName); }
+
+// Columns only staff fill in (not also set by the admin) - used to tell whether the work is filled in.
+function projectStaffOnlyColumns(){ return projectColumns.filter(c=>c.showStaff && !c.showAdmin); }
+
+function projectTaskHasStaffValue(t){
+  if(t.completedAt || t.firstCompletedAt) return true;
+  return projectStaffOnlyColumns().some(c=>String(getProjectTaskValue(t,c)||"").trim());
+}
+
+// Card / PDF / notification heading: the first column that has a value. If the first column is empty,
+// a staff-filled column is preferred.
+function projectTaskTitle(t, fallback){
+  const has = c => c && String(getProjectTaskValue(t,c)||"").trim();
+  const col = [projectColumns[0], ...projectStaffOnlyColumns(), ...projectColumns].find(has);
+  return col ? String(getProjectTaskValue(t,col)) : (fallback || "Untitled task");
+}
+
+// A task counts as "assigned by the admin" when it was created through the Assign Task form (only that
+// form records createdByName). Tasks added by users are marked source:"user". The last test covers
+// old records that have neither.
+function ptIsAdminAssigned(t){
+  if(!t) return false;
+  if(t.createdByName) return true;
+  if(t.source === "user") return false;
+  return !!String(t.taskName || "").trim();
 }
 
 async function loadProjectFieldLabels(){
@@ -1797,7 +1818,7 @@ async function loadProjectFieldLabels(){
     if(snap.exists()){
       const d = snap.data();
       if(Array.isArray(d.columns)){
-        projectColumns = normalizeProjectColumns(d.columns, d.columnsVersion === 2);
+        projectColumns = normalizeProjectColumns(d.columns, d.columnsVersion);
       }else{
         // Migrate the older four-name settings automatically.
         projectColumns = normalizeProjectColumns([
@@ -1807,8 +1828,6 @@ async function loadProjectFieldLabels(){
           {key:"staffName", label:d.staffName || "Staff Name", required:false}
         ]);
       }
-    }else{
-      projectColumns = normalizeProjectColumns(projectColumns);
     }
   }catch(err){ console.error("Could not load project field labels:", err); }
   renderProjectColumnsSettings();
@@ -1835,8 +1854,13 @@ function renderProjectColumnsSettings(){
       <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);margin-top:8px;">
         <input type="checkbox" class="project-column-required" ${c.required?'checked':''} /> Required
       </label>
+      <div style="font-size:12px;font-weight:700;color:var(--text);margin-top:10px;">Visible to</div>
+      ${[["showAdmin","Admin","Assign Task form"],["showStaff","Staff","filled in on a task assigned to them"],["showUser","User Add Task","when a user adds a new task"]].map(([prop,name,help])=>`
       <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);margin-top:6px;">
-        <input type="checkbox" class="project-column-staff-filled" ${c.filledBy==='staff'?'checked':''} /> Filled in by staff (not admin) — shown on the staff's own task view instead of the admin Assign Task form
+        <input type="checkbox" class="project-column-flag" data-index="${i}" data-flag="${prop}" ${c[prop]?'checked':''} /> <span><b>${name}</b> — ${help}</span>
+      </label>`).join("")}
+      <label style="display:flex;align-items:center;gap:7px;font-size:12px;color:var(--text-muted);margin-top:10px;border-top:1px solid var(--border);padding-top:8px;">
+        <input type="checkbox" class="project-column-staff-name" data-index="${i}" ${c.isStaffName?'checked':''} /> This column is the staff name
       </label>
     </div>`).join("");
 
@@ -1846,8 +1870,13 @@ function renderProjectColumnsSettings(){
   box.querySelectorAll(".project-column-required").forEach((input,i)=>input.addEventListener("change",()=>{
     projectColumns[i].required=input.checked;
   }));
-  box.querySelectorAll(".project-column-staff-filled").forEach((input,i)=>input.addEventListener("change",()=>{
-    projectColumns[i].filledBy = input.checked ? "staff" : "admin";
+  box.querySelectorAll(".project-column-flag").forEach(input=>input.addEventListener("change",()=>{
+    projectColumns[Number(input.dataset.index)][input.dataset.flag] = input.checked;
+  }));
+  box.querySelectorAll(".project-column-staff-name").forEach(input=>input.addEventListener("change",()=>{
+    // Only one column can be the staff name.
+    projectColumns.forEach((c,i)=>c.isStaffName = input.checked && i === Number(input.dataset.index));
+    renderProjectColumnsSettings();
   }));
   box.querySelectorAll(".project-col-up").forEach(btn=>btn.addEventListener("click",()=>moveProjectColumn(btn.dataset.key,-1)));
   box.querySelectorAll(".project-col-down").forEach(btn=>btn.addEventListener("click",()=>moveProjectColumn(btn.dataset.key,1)));
@@ -1871,7 +1900,7 @@ async function deleteProjectColumn(key){
 
 $("addProjectColumnBtn").addEventListener("click",()=>{
   const key=`col_${Date.now()}_${Math.random().toString(36).slice(2,7)}`;
-  projectColumns.push({key,label:"New Column",required:false,filledBy:"admin"});
+  projectColumns.push({key,label:"New Column",required:false,showAdmin:true,showStaff:false,showUser:false,isStaffName:false});
   renderProjectColumnsSettings();
   const inputs=document.querySelectorAll("#projectColumnsSettings .project-column-name");
   const last=inputs[inputs.length-1];
@@ -1892,8 +1921,8 @@ $("saveAppSettingsBtn").addEventListener("click", async ()=>{
     // staffFillKeys / allColumnKeys let the database rules follow whatever columns are set up here
     // (which fields staff may fill in, and which a rejected task may be corrected on).
     await setDoc(doc(db, "settings", "projectTaskLabels"), {
-      columns: projectColumns, columnsVersion: 2,
-      staffFillKeys: projectColumns.filter(c=> c.filledBy === "staff").map(c=> c.key),
+      columns: projectColumns, columnsVersion: 3,
+      staffFillKeys: projectColumns.filter(c=> c.showStaff).map(c=> c.key),
       allColumnKeys: projectColumns.map(c=> c.key)
     }, { merge: true });
     await setDoc(doc(db, "settings", "dailyTaskReportLabels"), { columns: dailyTaskColumns }, { merge: true });
@@ -3840,13 +3869,11 @@ async function downloadProjectPdf(projectId, taskIdsFilter){
       const rows=[];
       projectColumns.forEach(c=>{
         const v=getProjectTaskValue(t,c);
-        rows.push(`${c.label}: ${v || (c.key === "staffName" ? "Not assigned" : "")}`);
+        rows.push(`${c.label}: ${v || (c.isStaffName ? "Not assigned" : "")}`);
       });
       // Only report a completion time once Job Details has actually been
       // filled in — otherwise it's just the assignment/creation time.
-      const staffColsPdf = projectColumns.filter(c=>c.filledBy==="staff");
-      const hasStaffValuePdf = staffColsPdf.some(c=>String(getProjectTaskValue(t,c)||"").trim());
-      const completedTs = hasStaffValuePdf ? (t.completedAt || t.createdAt) : null;
+      const completedTs = projectTaskHasStaffValue(t) ? (t.completedAt || t.createdAt) : null;
       if(t.firstCompletedAt) rows.push(`First completed: ${fmtDate(t.firstCompletedAt)}`);
       else if(completedTs) rows.push(`Job completed: ${fmtDate(completedTs)}`);
       if(Array.isArray(t.resubmissions)){
@@ -3858,15 +3885,7 @@ async function downloadProjectPdf(projectId, taskIdsFilter){
       const wrapped = rows.map(r=>pdf.splitTextToSize(r, contentW-24));
       const bodyLines = wrapped.reduce((n,w)=>n+w.length,0);
 
-      // Prefer a real "Task" field the admin actually filled in; if that's
-      // blank (common — admins often leave it empty and rely on the staff's
-      // Job Details instead), fall back to the first staff-filled field
-      // with a value. Only fall back to a generic label if both are empty.
-      const taskNameCol = projectColumns.find(c=>c.key==="taskName");
-      const staffValCol = projectColumns.find(c=>c.filledBy==="staff" && String(getProjectTaskValue(t,c)||"").trim());
-      let titleText = (taskNameCol && String(getProjectTaskValue(t,taskNameCol)||"").trim())
-        || (staffValCol && getProjectTaskValue(t,staffValCol))
-        || `Task ${i+1}`;
+      const titleText = projectTaskTitle(t, `Task ${i+1}`);
       pdf.setFontSize(11);
       pdf.setFont(undefined,"bold");
       const titleWrapped = pdf.splitTextToSize(`${i+1}. ${titleText}`, contentW-32);
@@ -3960,14 +3979,13 @@ async function downloadFullProjectReport(projectId, btn){
     if(!tasks.length){
       pdf.text("No tasks.", marginL, y); y+=14;
     } else {
-      const nameCol = projectColumns.find(c=>c.key==="taskName") || projectColumns[0];
       tasks.forEach((t,i)=>{
         if(y > pageH-60){ pdf.addPage(); y=50; }
-        const title = nameCol ? getProjectTaskValue(t,nameCol) : "Task";
+        const title = projectTaskTitle(t);
         pdf.setFont(undefined,"bold");
         pdf.text(`${i+1}. ${title||"Untitled task"}  [${(t.status||"pending").toUpperCase()}]`, marginL, y); y+=12;
         pdf.setFont(undefined,"normal");
-        projectColumns.filter(c=>c!==nameCol).forEach(c=>{
+        projectColumns.forEach(c=>{
           const val = getProjectTaskValue(t,c);
           if(String(val||"").trim()){
             const lines = pdf.splitTextToSize(`${c.label}: ${val}`, marginR-marginL-10);
@@ -4695,14 +4713,10 @@ function renderTaskNotificationsBanner(){
   allProjectTasks.forEach(t=>{
     if(!canAccessProject(t.projectId)) return;
     if(t.status === "approved") return;
-    const taskNameCol=projectColumns.find(c=>c.key==="taskName");
-    const legacyTaskCol=projectColumns.find(c=>c.key==="task");
-    let title = taskNameCol ? getProjectTaskValue(t,taskNameCol) : "";
-    if(!String(title).trim() && legacyTaskCol) title = getProjectTaskValue(t,legacyTaskCol);
-    if(!String(title).trim() && projectColumns[0]) title = getProjectTaskValue(t,projectColumns[0]);
-    const staffCols=projectColumns.filter(c=>c.filledBy==="staff");
-    const hasStaffValue=staffCols.some(c=>String(getProjectTaskValue(t,c)||"").trim());
-    const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
+    const title = projectTaskTitle(t);
+    const staffCols=projectColumns.filter(c=>c.showStaff);
+    const hasStaffValue=projectTaskHasStaffValue(t);
+    const assignedByAdmin=ptIsAdminAssigned(t);
     const isRejected = t.status === "rejected";
     const isNew = !!(staffCols.length && assignedByAdmin && !hasStaffValue && !isRejected);
     if(!isNew && !isRejected) return;
@@ -4711,7 +4725,7 @@ function renderTaskNotificationsBanner(){
       id: t.id,
       projectId: t.projectId,
       projectName: project ? (project.name||"Project") : (t.projectName||"Project"),
-      title: title || "Untitled task",
+      title,
       kind: isRejected ? "rejected" : "new",
       notificationAt: isRejected ? (t.rejectedAt || t.updatedAt || t.createdAt) : (t.assignedAt || t.updatedAt || t.createdAt)
     });
@@ -5147,24 +5161,20 @@ function renderCurrentProjectTasks(){
       if(!String(v).trim()) return "";
       return `<div class="detail-row"><b>${escapeHtml(c.label)}:</b> ${escapeHtml(String(v))}</div>`;
     }).filter(Boolean).join("");
-    const taskNameCol=projectColumns.find(c=>c.key==="taskName");
-    const legacyTaskCol=projectColumns.find(c=>c.key==="task");
-    let title = taskNameCol ? getProjectTaskValue(t,taskNameCol) : "";
-    if(!String(title).trim() && legacyTaskCol) title = getProjectTaskValue(t,legacyTaskCol);
-    if(!String(title).trim() && projectColumns[0]) title = getProjectTaskValue(t,projectColumns[0]);
-    const staffCols=projectColumns.filter(c=>c.filledBy==="staff");
-    const hasStaffValue=staffCols.some(c=>String(getProjectTaskValue(t,c)||"").trim());
+    const title = projectTaskTitle(t);
+    const staffCols=projectColumns.filter(c=>c.showStaff);
+    const hasStaffValue=projectTaskHasStaffValue(t);
     // Any rejected task gets the resubmit button, whether admin assigned it
     // or staff created it themselves. Otherwise the "Add Job Details" button
     // only appears on a task the admin assigned that isn't filled in yet.
     // This is about doing the WORK on a task, so it's shown to any non-admin
     // (including a verified staff member) the same way.
-    const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
-    const showAddJobDetails=!isAdmin && staffCols.length && (t.status==="rejected" || (assignedByAdmin && !hasStaffValue));
+    const assignedByAdmin=ptIsAdminAssigned(t);
+    const showAddJobDetails=!isAdmin && (t.status==="rejected" || (staffCols.length && assignedByAdmin && !hasStaffValue));
     // A task admin assigned isn't ready for review until staff has actually
     // filled in Job Details — until then there's nothing to Approve/Reject.
-    const awaitingJobDetails = assignedByAdmin && !hasStaffValue && t.status!=="rejected" && t.status!=="approved";
-    const staffNameCol=projectColumns.find(c=>c.key==="staffName");
+    const awaitingJobDetails = staffCols.length && assignedByAdmin && !hasStaffValue && t.status!=="rejected" && t.status!=="approved";
+    const staffNameCol=projectStaffNameColumn();
     const assignedStaffName=staffNameCol ? String(getProjectTaskValue(t,staffNameCol)||"").trim() : "";
     let statusBadge;
     if(t.status === "approved"){
@@ -5174,7 +5184,7 @@ function renderCurrentProjectTasks(){
         ? '<span class="badge badge-rejected">Rejected</span>'
         : '<span class="badge badge-rejected-alert">Rejected — please review &amp; resubmit</span>';
     } else if(showAddJobDetails){
-      statusBadge = `<span class="badge badge-assigned">New task assigned to ${escapeHtml(assignedStaffName || "assigned staff")}</span>`;
+      statusBadge = `<span class="badge badge-assigned">New task assigned${assignedStaffName ? ` to ${escapeHtml(assignedStaffName)}` : ""}</span>`;
     } else {
       statusBadge = '<span class="badge badge-open">Pending approval</span>';
     }
@@ -5241,7 +5251,7 @@ function renderCurrentProjectTasks(){
     return `<div class="card" style="cursor:default;align-items:flex-start;">
       ${checkboxHtml}
       <div class="card-body">
-        <p class="card-title">${escapeHtml(String(title||"Untitled task"))}</p>
+        <p class="card-title">${escapeHtml(title)}</p>
         ${rows}
         ${completedLine}
         ${resubmissionLines}
@@ -5254,7 +5264,7 @@ function renderCurrentProjectTasks(){
           ${statusBadge}
           ${ratingBadge}
           ${taskActionButtons}
-          ${showAddJobDetails ? `<button class="btn btn-light fill-job-details" data-task-id="${t.id}">${t.status==="rejected" ? "Resubmit / Edit Task" : (hasStaffValue ? "Update Job Details" : "Add Job Details")}</button>` : ""}
+          ${showAddJobDetails ? `<button class="btn btn-light fill-job-details" data-task-id="${t.id}">${t.status==="rejected" ? "Resubmit / Edit Task" : escapeHtml(staffCols.length===1 ? `Add ${staffCols[0].label}` : "Add Details")}</button>` : ""}
         </div>
       </div></div>`;
   }).join("");
@@ -5417,7 +5427,7 @@ function openTaskRatingModal(id){
   ratingTaskId = id;
   selectedTaskRating = 0;
   const t = allProjectTasks.find(x=>x.id===id);
-  const staffCol = projectColumns.find(c=>c.key==="staffName");
+  const staffCol = projectStaffNameColumn();
   const staffName = (t && staffCol) ? (getProjectTaskValue(t, staffCol) || "the assigned staff") : "the assigned staff";
   $("taskRatingHint").textContent = `Rate ${staffName}'s work on this task after approval (optional — tap Skip to leave it unrated).`;
   $("taskRatingError").textContent = "";
@@ -5454,17 +5464,15 @@ function renderProjectTaskFields(values={}, mode="admin"){
   if(showAdminName){
     $("projectTaskAdminName").value = "";
   }
-  // "staffCreate" is used when staff add a brand-new task themselves — same
-  // fields as before this admin/staff split existed, minus the admin-only
-  // "Task" (taskName) field, which staff don't need to set.
-  // "staffResubmit" is used when correcting a REJECTED task — every column
-  // is editable, since the mistake causing rejection might be in
-  // Location/Unit Number/Staff Name, not just Job Details.
-  currentTaskFormColumns = (mode==="staffCreate" || mode==="adminEditFull")
-    ? projectColumns.filter(c=>c.key!=="taskName")
-    : mode==="staffResubmit"
-      ? projectColumns
-      : projectColumns.filter(c => mode==="staff" ? c.filledBy==="staff" : c.filledBy!=="staff");
+  // "staffCreate" = a user adding a new task, "staff" = staff filling an assigned task,
+  // "staffResubmit" = correcting a REJECTED task (every column in use, since the mistake could be
+  // anywhere), "adminEditFull" = admin editing a task that a user added.
+  currentTaskFormColumns =
+      mode==="staffCreate"   ? projectColumns.filter(c=>c.showUser)
+    : mode==="staff"         ? projectColumns.filter(c=>c.showStaff)
+    : mode==="staffResubmit" ? projectColumns.filter(c=>c.showAdmin || c.showStaff || c.showUser)
+    : mode==="adminEditFull" ? projectColumns.filter(c=>c.showUser || c.showAdmin)
+    : projectColumns.filter(c=>c.showAdmin);
   if(!currentTaskFormColumns.length){
     box.innerHTML='<div class="hint" style="padding:8px 0;">No fields configured for this form.</div>';
     return;
@@ -5532,17 +5540,11 @@ async function deleteProject(id){
 function openEditProjectTask(id){
   if(!isAdmin && !hasStaffPermission("project.edit")) return;
   const t=allProjectTasks.find(x=>x.id===id); if(!t) return;
-  // If this task was assigned by admin (has a Task name), edit the admin
-  // fields as before — staff fill in Job Details separately. If it was
-  // created by staff themselves (no Task name was ever set), there's no
-  // point showing an empty "Task" field to edit — show every field staff
-  // actually filled in instead, including Job Details.
-  const taskNameCol=projectColumns.find(c=>c.key==="taskName");
-  const wasAssignedByAdmin = taskNameCol && String(getProjectTaskValue(t,taskNameCol)||"").trim();
-  const mode = wasAssignedByAdmin ? "admin" : "adminEditFull";
-  const cols = wasAssignedByAdmin
-    ? projectColumns.filter(c=>c.filledBy!=="staff")
-    : projectColumns.filter(c=>c.key!=="taskName");
+  // Tasks assigned by admin show the Admin columns. Tasks added by a user show what the user could
+  // fill in, plus the Admin columns.
+  const mode = ptIsAdminAssigned(t) ? "admin" : "adminEditFull";
+  renderProjectTaskFields({}, mode);
+  const cols = currentTaskFormColumns;
   const values={};
   cols.forEach(c=>values[c.key]=getProjectTaskValue(t,c));
   editingProjectTaskId=id;
@@ -5563,26 +5565,17 @@ function openEditProjectTask(id){
 function openFillJobDetails(id){
   if(isAdmin) return;
   const t=allProjectTasks.find(x=>x.id===id); if(!t) return;
-  const cols=projectColumns.filter(c=>c.filledBy==="staff");
-  if(!cols.length) return;
-  const taskNameCol=projectColumns.find(c=>c.key==="taskName");
-  const assignedByAdmin=ptIsAdminAssigned(t, taskNameCol);
-  const hasStaffValue=cols.some(c=>String(getProjectTaskValue(t,c)||"").trim());
+  const cols=projectColumns.filter(c=>c.showStaff);
   const isRejected = t.status === "rejected";
-  if(!isRejected){
-    if(!assignedByAdmin || hasStaffValue) return;
-  }
-  // A rejected task might have been rejected because of a mistake in
-  // Location/Unit Number/Staff Name, not just Job Details — so resubmitting
-  // opens every column for editing, not just the Job Details field.
-  const formCols = isRejected ? projectColumns : cols;
+  if(!isRejected && (!cols.length || !ptIsAdminAssigned(t) || projectTaskHasStaffValue(t))) return;
   const mode = isRejected ? "staffResubmit" : "staff";
+  renderProjectTaskFields({}, mode);
   const values={};
-  formCols.forEach(c=>values[c.key]=getProjectTaskValue(t,c));
+  currentTaskFormColumns.forEach(c=>values[c.key]=getProjectTaskValue(t,c));
   editingProjectTaskId=id;
   $("projectTaskError").textContent="";
   renderProjectTaskFields(values, mode);
-  $("newProjectTaskTitle").textContent=isRejected ? "Resubmit / Edit Task" : "Job Details";
+  $("newProjectTaskTitle").textContent=isRejected ? "Resubmit / Edit Task" : (cols.length===1 ? cols[0].label : "Task Details");
   $("saveProjectTaskBtn").textContent="Save";
   showModal("newProjectTaskModal");
 }
@@ -5644,7 +5637,7 @@ function prShowProjectActionChooser(p, createMode){
   const list = $("projectTaskProjectSelectList");
   const submittedCount = prSubmittedCountForProject(p.id);
   const isElevated = createMode === "admin" && (isAdmin || hasStaffPermission("project.create"));
-  const canUserAdd = createMode === "user" && !isAdmin && !isAuthorizedStaffVerified && projectAllowsUserTasks(p);
+  const canUserAdd = createMode === "user" && !isAdmin && !isAuthorizedStaffVerified && projectAllowsUserTasks(p) && projectColumns.some(c=>c.showUser);
   list.innerHTML = `
     <div class="hint" style="margin-bottom:10px;">${escapeHtml(p.name||"Project")}</div>
     ${isElevated ? `<button type="button" class="btn btn-navy" id="ptaskChooseAddTask" style="display:block;width:100%;margin-bottom:8px;padding:12px;">Assign Task</button>` : ""}
@@ -5716,15 +5709,25 @@ $("saveProjectTaskBtn").addEventListener("click",async()=>{
     if(!projectAllowsUserTasks(pr)){ $("projectTaskError").textContent="The admin has turned off adding tasks for this project."; return; }
   }
   const values=collectProjectTaskValues();
-  const missing=currentTaskFormColumns.filter(c=>c.required && !String(values[c.key]||"").trim());
+  // On a resubmission, only require what the person's own forms ask for.
+  const editedTask = editingProjectTaskId ? allProjectTasks.find(t=>t.id===editingProjectTaskId) : null;
+  const mustFill = c => currentTaskFormMode !== "staffResubmit" || c.showStaff || (c.showUser && !ptIsAdminAssigned(editedTask));
+  const missing=currentTaskFormColumns.filter(c=>c.required && mustFill(c) && !String(values[c.key]||"").trim());
   $("projectTaskError").textContent="";
+  if(!currentTaskFormColumns.length){$("projectTaskError").textContent="No columns are set up for this form. Ask the admin to tick columns in App settings.";return;}
+  if(!editingProjectTaskId && !Object.values(values).some(v=>v)){$("projectTaskError").textContent="Please fill at least one field.";return;}
   const needsAdminName = (currentTaskFormMode === "admin" || currentTaskFormMode === "adminEditFull");
   const adminName = needsAdminName ? $("projectTaskAdminName").value.trim() : "";
   if(needsAdminName && !adminName){$("projectTaskError").textContent="Please enter your name.";return;}
   if(missing.length){$("projectTaskError").textContent=`Please fill: ${missing.map(c=>c.label).join(", ")}.`;return;}
   $("saveProjectTaskBtn").disabled=true;
   try{
-    const payload={projectId:currentProjectId,projectName:currentProjectName,updatedAt:serverTimestamp()};
+    // Staff saves must not send projectId / projectName: the database rules reject any change to them,
+    // which blocked saving on older tasks after a project was renamed.
+    const isStaffSave = currentTaskFormMode==="staff" || currentTaskFormMode==="staffResubmit";
+    const payload = isStaffSave ? {updatedAt:serverTimestamp()}
+      : {projectId:currentProjectId,projectName:currentProjectName,updatedAt:serverTimestamp()};
+    if(!editingProjectTaskId && currentTaskFormMode==="staffCreate") payload.source="user";
     currentTaskFormColumns.forEach(c=>payload[c.key]=values[c.key]||null);
     if(!editingProjectTaskId || currentTaskFormMode==="staff" || currentTaskFormMode==="staffResubmit"){
       // New tasks always start at Pending. Staff filling in / resubmitting
