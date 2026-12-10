@@ -1008,7 +1008,13 @@ let allProjectTasks = [];
 // Project Tasks modal button, and the Project Reports "+" chooser that
 // normal (non-admin) users go through — see prSubmittedCountForProject.
 let allSubmittedProgressJobs = [];
+// Archived (and deleted) projects raise no notifications and show no counts.
+function isProjectLive(projectId){
+  const p = allProjects.find(x=>x.id===projectId);
+  return !!p && !p.archived;
+}
 function prSubmittedCountForProject(projectId){
+  if(!isProjectLive(projectId)) return 0;
   return allSubmittedProgressJobs.filter(j=> j.projectId===projectId).length;
 }
 // Progress Report jobs that are admin-assigned to a staff member but not yet
@@ -1017,6 +1023,7 @@ function prSubmittedCountForProject(projectId){
 // banner can show without needing a project opened first.
 let allAssignedProgressJobs = [];
 function prAssignedCountForProject(projectId){
+  if(!isProjectLive(projectId)) return 0;
   return allAssignedProgressJobs.filter(j=> j.projectId===projectId).length;
 }
 function prBadgeHtml(count){
@@ -4711,7 +4718,7 @@ function renderTaskNotificationsBanner(){
 
   const items=[];
   allProjectTasks.forEach(t=>{
-    if(!canAccessProject(t.projectId)) return;
+    if(!canAccessProject(t.projectId) || !isProjectLive(t.projectId)) return;
     if(t.status === "approved") return;
     const title = projectTaskTitle(t);
     const staffCols=projectColumns.filter(c=>c.showStaff);
@@ -4820,7 +4827,7 @@ function renderProgressApprovalBanner(){
     if(!byProject[j.projectId]) byProject[j.projectId] = [];
     byProject[j.projectId].push(j);
   });
-  const items = Object.keys(byProject).filter(pid=> canAccessProject(pid)).map(pid=>{
+  const items = Object.keys(byProject).filter(pid=> canAccessProject(pid) && isProjectLive(pid)).map(pid=>{
     const project = allProjects.find(p=>p.id===pid);
     const jobs = byProject[pid];
     const latest = jobs.reduce((a,b)=>{
@@ -4871,7 +4878,7 @@ function renderProgressAssignedBanner(){
   if(!box) return;
   if(isAdmin || !allAssignedProgressJobs.length){ box.style.display="none"; box.innerHTML=""; return; }
 
-  const items = allAssignedProgressJobs.filter(j=> canAccessProject(j.projectId)).map(j=>{
+  const items = allAssignedProgressJobs.filter(j=> canAccessProject(j.projectId) && isProjectLive(j.projectId)).map(j=>{
     const project = allProjects.find(p=>p.id===j.projectId);
     return {
       projectId: j.projectId,
@@ -4970,7 +4977,7 @@ function renderProjectList(){
     const tasks = canManageProjects ? allTasksForProject : allTasksForProject.filter(t=>t.status !== "approved");
     let projectCardButtons = "";
     if(isAdmin || hasStaffPermission("project.edit")) projectCardButtons += `<button class="btn btn-light edit-project" data-project-id="${p.id}">Edit</button>`;
-    if(isAdmin || hasStaffPermission("project.delete")) projectCardButtons += `<button class="btn btn-red delete-project" data-project-id="${p.id}">Delete</button>`;
+    if(p.archived && (isAdmin || hasStaffPermission("project.delete"))) projectCardButtons += `<button class="btn btn-red delete-project" data-project-id="${p.id}">Delete</button>`;
     if(isAdmin) projectCardButtons += `<button class="btn btn-light toggle-user-add" data-project-id="${p.id}" title="Allow or block normal users from adding tasks in this project">User Add Task: ${projectAllowsUserTasks(p) ? "ON" : "OFF"}</button>`;
     if(canManageProjects && hasStaffPermission("project.export")) projectCardButtons += `<button class="btn btn-navy pdf-project" data-project-id="${p.id}">Download PDF</button>`;
     const adminActions = projectCardButtons ? `<div style="margin-top:8px;display:flex;gap:6px;flex-wrap:wrap;">${projectCardButtons}</div>` : "";
@@ -5637,7 +5644,10 @@ function prShowProjectActionChooser(p, createMode){
   const list = $("projectTaskProjectSelectList");
   const submittedCount = prSubmittedCountForProject(p.id);
   const isElevated = createMode === "admin" && (isAdmin || hasStaffPermission("project.create"));
-  const canUserAdd = createMode === "user" && !isAdmin && !isAuthorizedStaffVerified && projectAllowsUserTasks(p) && projectColumns.some(c=>c.showUser);
+  // Admin and approved staff (with the create permission) get Add Task next to Assign Task. The
+  // per-project "user tasks" switch applies to normal users only.
+  const canUserAdd = projectColumns.some(c=>c.showUser) && (isElevated
+    || (createMode === "user" && !isAdmin && !isAuthorizedStaffVerified && projectAllowsUserTasks(p)));
   list.innerHTML = `
     <div class="hint" style="margin-bottom:10px;">${escapeHtml(p.name||"Project")}</div>
     ${isElevated ? `<button type="button" class="btn btn-navy" id="ptaskChooseAddTask" style="display:block;width:100%;margin-bottom:8px;padding:12px;">Assign Task</button>` : ""}
@@ -6562,7 +6572,7 @@ let prTreeListenerUnsub = null;
 let prJobs = [];                 // progressJobs docs for the open project whose item still exists in the tree
 // Completion Report PDF: which sections to include (remembered on this device; all ticked by default)
 const PR_PDF_SECTIONS = [
-  ["summary", "Management summary", "status totals, circles, progress by item, remarks"],
+  ["summary", "Management summary", "status totals, vital jobs, progress by item, remarks"],
   ["stage", "Stage analysis", "camp cards and done / total by job type"],
   ["staff", "Staff performance", "work per person, per day"],
   ["tracker", "Detailed tracker", "items across jobs with circles, technician, remarks"],
@@ -6998,6 +7008,8 @@ function prStatusBadge(status){
 // sent back for rework (rejectionNote present), or — admin only — awaiting
 // approval. Shared by the tab badge and the tab's own render.
 function prNotifItems(){
+  const proj = allProjects.find(p=>p.id===prCurrentProjectId);
+  if(proj && proj.archived) return { assigned:[], rejected:[], awaiting:[] };
   const rejected = prJobs.filter(j=> j.status==="in_progress" && j.rejectionNote);
   const assigned = prJobs.filter(j=> j.assignedStaff && (j.status==="pending" || j.status==="in_progress") && !j.rejectionNote);
   const awaiting = isAdmin ? prJobs.filter(j=> j.status==="submitted") : [];
@@ -8280,6 +8292,21 @@ function prPdfManagementPages(pdf, jobs, ctx){
   });
   y += 150;
 
+  // ---- vital jobs: their own progress, next to the overall figure ----
+  const vitalJobs = sorted.filter(j=> ctx.vital && ctx.vital.has(prJobNameKey(j.jobLabel)));
+  if(vitalJobs.length){
+    const byVital = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel));
+    y = need(y, 16 + 19 * Math.min(byVital.size + 2, 6));
+    y = title("Vital jobs progress (completed / total)", y);
+    y = barRow("Overall project (all jobs)", all.done, all.total, y, NAVY);
+    byVital.forEach(list=>{
+      y = need(y, 22); const s = stat(list);
+      y = barRow(String(list[0].jobLabel || "").trim(), s.done, s.total, y, "#B45309");
+    });
+    if(byVital.size > 1){ y = need(y, 22); const s = stat(vitalJobs); y = barRow("All vital jobs together", s.done, s.total, y); }
+    y += 16;
+  }
+
   const tops = groupBy(sorted, topOf);
   y = title("Progress by item (completed / total jobs)", y);
   let shown = 0;
@@ -8781,7 +8808,7 @@ async function prDownloadPdf(sections){
     generated: new Date().toLocaleString("en-GB"),
     scopeNote: [itemFilterLabel ? `Item(s): ${itemFilterLabel}` : "", dateFilterLabel ? `Date filter: ${dateFilterLabel}` : ""].filter(Boolean).join("   |   "),
     from: prReportDateFrom || "", to: prReportDateTo || "",
-    order: treeOrderIndex, labels: labelsByPath, remarks: remarkList,
+    order: treeOrderIndex, labels: labelsByPath, remarks: remarkList, vital: prVitalNames(),
     footer: "Detailed tracker pages follow after the summary pages." + (withRegister ? " The full job history and photos follow after the tracker." : "")
   };
   if(!(S.summary || S.stage || S.staff || S.tracker || S.register)){ alert("Tick at least one section to include in the PDF."); return; }
@@ -9308,7 +9335,7 @@ $("prCopyItemsGoBtn").addEventListener("click", async ()=>{
               unitPath: m.newPath, unitLabel: m.newLabel,
               jobLabel: j.jobLabel, status: "pending", order: baseOrder + rank,
               currentStaff: null, currentNote: null,
-              photoRequired: j.photoRequired || false,
+              photoRequired: j.photoRequired || false, vital: !!j.vital,
               customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
               logs: [],
               completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
@@ -9568,6 +9595,20 @@ function renderPrTreeEditor(){
   }
 }
 
+// Vital jobs are matched by job NAME across the project: marking one "Commissioning" job marks
+// them all, and a "Commissioning" job added later counts too.
+function prJobNameKey(label){ return String(label || "").trim().toLowerCase(); }
+function prVitalNames(){ return new Set(prJobs.filter(j=> j.vital).map(j=> prJobNameKey(j.jobLabel))); }
+async function prSetVitalByName(label, vital){
+  const key = prJobNameKey(label);
+  const targets = prJobs.filter(j=> prJobNameKey(j.jobLabel) === key && !!j.vital !== vital);
+  for(let i = 0; i < targets.length; i += 400){
+    const batch = writeBatch(db);
+    targets.slice(i, i + 400).forEach(j=> batch.update(doc(db, "progressJobs", j.id), { vital, updatedAt: serverTimestamp() }));
+    await batch.commit();
+  }
+}
+
 function prOpenJobsEditor(path){
   const newUnitPath = path.join(">");
   // Same reasoning as the Items list above: only clear the selection when
@@ -9596,6 +9637,7 @@ function prOpenJobsEditor(path){
   crumbBox.innerHTML = `Jobs for <b>${escapeHtml(labelParts.join(" / "))}</b> <button class="btn btn-light" id="prJobsBackBtn" style="padding:3px 10px;font-size:12px;">&larr; Back</button>`;
   document.getElementById("prJobsBackBtn").addEventListener("click", ()=>{ prJobsEditorPath=null; prCopyPanelOpen=false; prCopyTargetIds=new Set(); renderPrTreeEditor(); });
 
+  const vitalNames = prVitalNames();
   const jobRows = unitJobs.map((j, idx)=> `
     <div class="card" style="cursor:default;">
       <div class="card-body">
@@ -9604,6 +9646,7 @@ function prOpenJobsEditor(path){
           <input type="text" class="pr-job-name" data-id="${j.id}" data-orig="${escapeHtml(j.jobLabel)}" value="${escapeHtml(j.jobLabel)}" style="flex:1 1 150px;min-width:0;padding:8px;border:1px solid var(--border);border-radius:8px;" />
           <button type="button" class="btn btn-light pr-job-up" data-id="${j.id}" title="Move up" ${idx===0 ? "disabled" : ""} style="padding:4px 9px;font-size:13px;flex-shrink:0;">&#9650;</button>
           <button type="button" class="btn btn-light pr-job-down" data-id="${j.id}" title="Move down" ${idx===unitJobs.length-1 ? "disabled" : ""} style="padding:4px 9px;font-size:13px;flex-shrink:0;">&#9660;</button>
+          <button type="button" class="btn btn-light pr-job-vital-toggle" data-id="${j.id}" title="Show this job's progress separately on the management summary" style="padding:4px 10px;font-size:11px;flex-shrink:0;${vitalNames.has(prJobNameKey(j.jobLabel)) ? "background:#FFF4E5;color:#8A4A06;font-weight:700;" : ""}">${vitalNames.has(prJobNameKey(j.jobLabel)) ? "★ Vital job" : "☆ Mark as vital"}</button>
           <button type="button" class="btn btn-light pr-job-photo-toggle" data-id="${j.id}" title="Require a photo when staff save progress on this job" style="padding:4px 10px;font-size:11px;flex-shrink:0;${j.photoRequired ? "background:var(--blue-bg);color:var(--blue);font-weight:700;" : ""}">${j.photoRequired ? "📷 Photo required" : "📷 Add photo requirement"}</button>
           <button type="button" class="btn btn-light pr-job-fields-btn" data-id="${j.id}" title="Extra boxes staff fill in for this job" style="padding:4px 10px;font-size:11px;flex-shrink:0;${(j.customFields||[]).length ? "background:var(--blue-bg);color:var(--blue);font-weight:700;" : ""}">🧾 ${(j.customFields||[]).length ? `Fields (${(j.customFields||[]).length})` : "Add fields"}</button>
           ${prStatusBadge(j.status)}
@@ -9705,6 +9748,26 @@ function prOpenJobsEditor(path){
   box.querySelectorAll(".pr-job-fields-btn").forEach(btn=>{
     btn.addEventListener("click", ()=>{ if(isAdmin) prOpenFieldsModal(btn.getAttribute("data-id")); });
   });
+  box.querySelectorAll(".pr-job-vital-toggle").forEach(btn=>{
+    btn.addEventListener("click", async ()=>{
+      if(!isAdmin) return;
+      const job = unitJobs.find(j=> j.id===btn.getAttribute("data-id"));
+      if(!job) return;
+      const makeVital = !vitalNames.has(prJobNameKey(job.jobLabel));
+      if(!confirm(makeVital
+        ? `Mark "${job.jobLabel}" as a vital job? This applies to every job with this name in the project.`
+        : `Remove "vital" from every "${job.jobLabel}" job in this project?`)) return;
+      btn.disabled = true;
+      try{
+        await prSetVitalByName(job.jobLabel, makeVital);
+        prOpenJobsEditor(prJobsEditorPath);
+      }catch(err){
+        console.error(err);
+        alert("Could not change the vital setting. Check your connection and try again.");
+        btn.disabled = false;
+      }
+    });
+  });
   box.querySelectorAll(".pr-job-photo-toggle").forEach(btn=>{
     btn.addEventListener("click", async ()=>{
       if(!isAdmin) return;
@@ -9779,7 +9842,7 @@ function prOpenJobsEditor(path){
           jobLabel: name.trim(), status: "pending",
           order: Date.now(),
           currentStaff: null, currentNote: null,
-          photoRequired: false,
+          photoRequired: false, vital: prVitalNames().has(prJobNameKey(name)),
           logs: [],
           completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
           createdAt: serverTimestamp(), createdBy: currentUser ? (currentUser.email||null) : null
@@ -9835,7 +9898,7 @@ function prOpenJobsEditor(path){
                 unitPath: targetUnitPath, unitLabel: targetLabel,
                 jobLabel: j.jobLabel, status: "pending", order: baseOrder + rank,
                 currentStaff: null, currentNote: null,
-                photoRequired: j.photoRequired || false,
+                photoRequired: j.photoRequired || false, vital: !!j.vital,
                 customFields: (j.customFields || []).map(f=> ({ id: prNodeIdGen(), label: f.label, options: f.options || [] })),
                 logs: [],
                 completedAt: null, completedBy: null, completedStaff: null, completedNote: null,
