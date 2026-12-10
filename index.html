@@ -5596,13 +5596,14 @@ function openProjectTaskProjectSelector(createMode="progressOnly"){
 
   $("projectTaskProjectSelectModal").querySelector("h2").textContent =
     createMode === "progressOnly" ? "Project Progress Report" : "Add Task to Project";
-  const projects = visibleProjects();
+  // Archived projects are finished, so the + button never offers them.
+  const projects = visibleProjects().filter(p=> !p.archived);
   const list = $("projectTaskProjectSelectList");
   const error = $("projectTaskProjectSelectError");
   error.textContent = "";
 
   if(!projects.length){
-    list.innerHTML = `<div class="hint" style="padding:18px 4px;text-align:center;">${isAuthorizedStaffVerified ? "No projects have been assigned to your account yet. Ask the admin to assign a Project Report." : "No available projects yet."}</div>`;
+    list.innerHTML = `<div class="hint" style="padding:18px 4px;text-align:center;">${isAuthorizedStaffVerified ? "No active projects are assigned to your account. Ask the admin to assign a Project Report." : "No available projects yet."}</div>`;
     showModal("projectTaskProjectSelectModal");
     return;
   }
