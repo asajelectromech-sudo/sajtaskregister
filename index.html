@@ -7908,7 +7908,7 @@ function prJobHistoryHtml(j, withPhotos){
 }
 
 // ---------- On-screen tracker: the same matrix as the PDF "Detailed tracker" ----------
-let prReportLayout = "list";   // "list" (cards by item) or "tracker" (matrix)
+let prReportLayout = "tracker";   // "tracker" (matrix, default) or "list" (cards by item)
 
 function prTrackerSymbol(state){
   const ring = (c, extra)=> `<svg width="18" height="18" viewBox="0 0 18 18" style="vertical-align:middle;"><circle cx="9" cy="9" r="7" fill="none" stroke="${c}" stroke-width="1.8"/>${extra||""}</svg>`;
@@ -8165,7 +8165,7 @@ function renderPrReportViewInner(){
     <div class="field">
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
-    <div class="chips" style="margin-top:14px;">${[["list","By item"],["tracker","Tracker"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
+    <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
     <div class="section-label" style="margin-top:10px;">${prReportLayout==="tracker" ? "Detailed tracker" : "By item"}</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
     ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit)
