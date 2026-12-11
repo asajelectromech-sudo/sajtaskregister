@@ -7958,7 +7958,7 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
   });
   if(!tables.size) return `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`;
   const cell = "padding:6px 8px;border-bottom:1px solid var(--border);text-align:center;";
-  const head = "padding:7px 8px;background:#1B3A5C;color:#fff;font-size:11px;vertical-align:middle;";
+  const head = "position:sticky;top:0;z-index:2;padding:7px 8px;background:#1B3A5C;color:#fff;font-size:11px;vertical-align:middle;";
   const stick = "position:sticky;left:0;z-index:1;text-align:left;min-width:76px;max-width:130px;";
   const legend = `<div class="meta" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:8px;">${[[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Awaiting approval"],[-1,"No such job"]].map(([v,t])=> `<span>${prTrackerSymbol(v)} ${t}</span>`).join("")}</div>`;
   const html = Array.from(tables.values()).map(T=>{
@@ -7978,10 +7978,10 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
     return `<div style="margin-bottom:14px;">
       <div class="card-title" style="margin:0 0 4px;">${escapeHtml(T.title)}</div>
       ${parent && parent.text ? `<div class="meta" style="color:#8a4a06;background:#fff4e5;border-radius:6px;padding:4px 8px;margin-bottom:6px;">Remark: ${escapeHtml(parent.text)}</div>` : ""}
-      <div class="pr-tracker-scroll" data-table="${escapeHtml(T.title)}" style="overflow-x:auto;border:1px solid var(--border);border-radius:8px;">
+      <div class="pr-tracker-scroll" data-table="${escapeHtml(T.title)}" style="overflow:auto;max-height:65vh;border:1px solid var(--border);border-radius:8px;">
         <table style="border-collapse:separate;border-spacing:0;width:100%;font-size:12px;">
           <thead><tr>
-            <th style="${head}${stick}">Item</th>
+            <th style="${head}${stick}z-index:3;">Item</th>
             <th style="${head}text-align:left;">Technician</th>
             ${cols.map(([,c])=> `<th style="${head}min-width:58px;max-width:90px;">${escapeHtml(c.name)}</th>`).join("")}
             <th style="${head}text-align:left;">Remarks</th>
@@ -8003,9 +8003,9 @@ function renderPrReportViewInner(){
   const modalEl = box.closest(".modal");
   const modalScrollTop = modalEl ? modalEl.scrollTop : 0;
   const itemListScrollTop = (document.getElementById("prReportItemPickerList") || {}).scrollTop || 0;
-  const trackerScroll = new Map([...box.querySelectorAll(".pr-tracker-scroll")].map(el=> [el.dataset.table, el.scrollLeft]));
+  const trackerScroll = new Map([...box.querySelectorAll(".pr-tracker-scroll")].map(el=> [el.dataset.table, [el.scrollLeft, el.scrollTop]]));
   function restorePrReportScroll(){
-    box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ el.scrollLeft = trackerScroll.get(el.dataset.table) || 0; });
+    box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const pos = trackerScroll.get(el.dataset.table) || [0,0]; el.scrollLeft = pos[0]; el.scrollTop = pos[1]; });
     if(modalEl) modalEl.scrollTop = modalScrollTop;
     const freshList = document.getElementById("prReportItemPickerList");
     if(freshList) freshList.scrollTop = itemListScrollTop;
