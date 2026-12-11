@@ -7663,17 +7663,21 @@ async function prAdminCloseJob(jobId){
   if(!isAdmin && !hasStaffPermission("progress.close")) return;
   const job = prJobs.find(j=> j.id===jobId);
   if(!job) return;
-  if(!confirm(`Close "${job.jobLabel}" as done? This skips staff name/note${job.photoRequired ? "/photo" : ""} and marks it as closed by admin.`)) return;
+  if(!confirm(`Close "${job.jobLabel}" as done? This skips the staff name${job.photoRequired ? " and photo" : ""}, keeps any note you typed, and marks it as closed by admin.`)) return;
   // "Admin" alone doesn't say WHO — and this button is also available to
   // Authorized Staff, not just admin — so completedStaff (the "Completed
   // by" summary line on the card) carries the actual signed-in email. The
   // log entry itself stays plain "Admin"; savedBy already carries the email
   // and prRenderLogEntry/prJobHistoryHtml show it generically for every
   // entry type, not just this one.
+  // Keep whatever was newly typed in the Note box. The box starts pre-filled with the last saved
+  // note, so an unchanged one is not recorded a second time.
+  const typed = prReadDraft(jobId).note;
+  const closeNote = typed === String(job.currentNote || "").trim() ? "" : typed;
   const closerName = currentUser && currentUser.email ? `Admin (${currentUser.email})` : "Admin";
   const entry = {
     date: new Date().toISOString().slice(0,10),
-    staffName: "Admin", note: "",
+    staffName: "Admin", note: closeNote,
     savedBy: currentUser ? (currentUser.email||null) : null,
     savedAt: Timestamp.now(),
     adminClosed: true
@@ -7919,6 +7923,23 @@ function prTrackerSymbol(state){
   return `<span title="Not started">${ring("#8A94A0")}</span>`;
 }
 
+// Newest written note across a row's jobs (Save progress, Submit as completed, Close job).
+// Approval / rejection messages are not notes. History itself is not changed.
+function prLatestNote(jobs){
+  let best = null;
+  const when = l=> l.savedAt && l.savedAt.toMillis ? l.savedAt.toMillis() : Number(new Date(l.savedAt || l.date || 0));
+  jobs.forEach(j=> (j.logs || []).forEach(l=>{
+    const note = String(l.note || "").trim();
+    if(!note || l.approved || l.rejected) return;
+    const at = when(l) || 0;
+    if(!best || at >= best.at) best = { at, note, job: String(j.jobLabel || "").trim(), date: l.date || "" };
+  }));
+  if(!best) return "";
+  const d = new Date(best.date + "T00:00:00");
+  const day = best.date && !isNaN(d) ? ` (${d.getDate()} ${["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][d.getMonth()]})` : "";
+  return `${best.job ? best.job + ": " : ""}${best.note}${day}`;
+}
+
 // jobs = what the cells show (item + date filters). shownPaths = items that pass the status / search / rating filters.
 function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
   const jn = j=> String(j.jobLabel || "").trim() || "(unnamed)";
@@ -7973,6 +7994,7 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
         <td style="${cell}text-align:left;font-size:11px;min-width:80px;color:#4a5a6a;">${escapeHtml(tech(u.jobs))}</td>
         ${cols.map(([k])=> `<td style="${cell}">${prTrackerSymbol(state(u.jobs.filter(j=> jn(j).toLowerCase() === k)))}</td>`).join("")}
         <td style="${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${escapeHtml(text)}</td>
+        <td style="${cell}text-align:left;font-size:11px;min-width:170px;color:#1f2933;">${escapeHtml(prLatestNote(u.jobs))}</td>
       </tr>`;
     }).join("");
     return `<div style="margin-bottom:14px;">
@@ -7985,6 +8007,7 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
             <th style="${head}text-align:left;">Technician</th>
             ${cols.map(([,c])=> `<th style="${head}min-width:58px;max-width:90px;">${escapeHtml(c.name)}</th>`).join("")}
             <th style="${head}text-align:left;">Remarks</th>
+            <th style="${head}text-align:left;">Notes</th>
           </tr></thead>
           <tbody>${rows}</tbody>
         </table>
@@ -8779,8 +8802,8 @@ function prPdfTrackerPages(pdf, jobs, ctx){
     for(let c0 = 0; c0 < colKeys.length; c0 += 14){
       const chunk = colKeys.slice(c0, c0 + 14), nC = chunk.length;
       const slW = 22, roomW = 92, techW = 78;
-      const cw = Math.max(28, Math.min(58, (W - slW - roomW - techW - 120) / nC));
-      const remW = W - slW - roomW - techW - nC * cw;
+      const cw = Math.max(28, Math.min(58, (W - slW - roomW - techW - 220) / nC));
+      const remW = (W - slW - roomW - techW - nC * cw) / 2, noteX = W + M - remW;
       const x0 = M, xRoom = x0 + slW, xTech = xRoom + roomW, xCols = xTech + techW, xRem = xCols + nC * cw;
       let y;
       function pageTop(){
@@ -8822,7 +8845,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
           const lines = pdf.splitTextToSize(T.cols.get(k), cw - 3).slice(0, 3);
           pdf.text(lines, xCols + i * cw + cw / 2, yy + 15 - (lines.length - 1) * 3.2, { align: "center" });
         });
-        pdf.setFontSize(7); pdf.text("Remarks", xRem + 6, yy + 18);
+        pdf.setFontSize(7); pdf.text("Remarks", xRem + 6, yy + 18); pdf.text("Notes", noteX + 6, yy + 18);
         pdf.setTextColor(INK);
         return yy + 30;
       }
@@ -8834,7 +8857,11 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         const tech = techOf(u.jobs);
         pdf.setFont(undefined,"normal");
         const techLines = tech ? pdf.splitTextToSize(tech, techW - 6).slice(0, 2) : [];
-        const rowH = (rmLines.length > 1 || techLines.length > 1) ? 22 : 16;
+        const noteText = prLatestNote(u.jobs);
+        pdf.setFontSize(6.8);
+        let noteLines = noteText ? pdf.splitTextToSize(noteText, remW - 10) : [];
+        if(noteLines.length > 3){ noteLines = noteLines.slice(0, 3); noteLines[2] = noteLines[2].replace(/.{3}$/, "") + "..."; }
+        const rowH = noteLines.length > 2 ? 28 : (rmLines.length > 1 || techLines.length > 1 || noteLines.length > 1) ? 22 : 16;
         if(y + rowH > PH - 28) y = pageTop();
         pdf.setFillColor(rmText ? "#FFF4E5" : (idx % 2 === 0 ? "#F3F5F7" : "#FFFFFF")); pdf.rect(x0, y, W, rowH, "F");
         pdf.setDrawColor("#E6EAEE"); pdf.line(x0, y + rowH, x0 + W, y + rowH);
@@ -8844,6 +8871,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); if(techLines.length) pdf.text(techLines, xTech + 4, cy + 2.3 - (techLines.length - 1) * 3.4);
         chunk.forEach((k, i)=> sym(xCols + i * cw + cw / 2, cy, stateOf(u.jobs.filter(j=> jn(j).toLowerCase() === k))));
         if(rmLines.length){ pdf.setFont(undefined,"bold"); pdf.setFontSize(6.8); pdf.setTextColor("#8A4A06"); pdf.text(rmLines, xRem + 6, cy + 2.3 - (rmLines.length - 1) * 3.4); pdf.setTextColor(INK); }
+        if(noteLines.length){ pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); pdf.text(noteLines, noteX + 6, cy + 2.3 - (noteLines.length - 1) * 3.4); }
         y += rowH;
       });
       pdf.setDrawColor(LINE); pdf.rect(x0, y - 0.2, W, 0.2);
