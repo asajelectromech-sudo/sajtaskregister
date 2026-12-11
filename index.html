@@ -7907,6 +7907,92 @@ function prJobHistoryHtml(j, withPhotos){
   return `<div class="meta" style="margin-top:4px;"><b>${escapeHtml(j.jobLabel||"")} history:</b></div>${lines}`;
 }
 
+// ---------- On-screen tracker: the same matrix as the PDF "Detailed tracker" ----------
+let prReportLayout = "list";   // "list" (cards by item) or "tracker" (matrix)
+
+function prTrackerSymbol(state){
+  const ring = (c, extra)=> `<svg width="18" height="18" viewBox="0 0 18 18" style="vertical-align:middle;"><circle cx="9" cy="9" r="7" fill="none" stroke="${c}" stroke-width="1.8"/>${extra||""}</svg>`;
+  if(state === -1) return `<span title="No such job" style="color:#b8c0c8;">&ndash;</span>`;
+  if(state === 2) return `<span title="Completed"><svg width="18" height="18" viewBox="0 0 18 18" style="vertical-align:middle;"><circle cx="9" cy="9" r="8" fill="#1F7A5A"/><path d="M5 9.2l2.7 2.8L13 6.2" fill="none" stroke="#fff" stroke-width="2"/></svg></span>`;
+  if(state === 1) return `<span title="In progress">${ring("#B45309", '<path d="M9 2a7 7 0 0 0 0 14z" fill="#B45309"/>')}</span>`;
+  if(state === 3) return `<span title="Awaiting approval">${ring("#2F5D9E", '<circle cx="9" cy="9" r="3" fill="#2F5D9E"/>')}</span>`;
+  return `<span title="Not started">${ring("#8A94A0")}</span>`;
+}
+
+// jobs = what the cells show (item + date filters). shownPaths = items that pass the status / search / rating filters.
+function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
+  const jn = j=> String(j.jobLabel || "").trim() || "(unnamed)";
+  const state = list=>{
+    if(!list.length) return -1;
+    if(list.every(j=> j.status === "done")) return 2;
+    if(list.some(j=> j.status === "submitted")) return 3;
+    if(list.some(j=> j.status === "in_progress" || j.status === "done")) return 1;
+    return 0;
+  };
+  const tech = list=>{
+    const c = new Map();
+    list.forEach(j=> (j.logs || []).forEach(l=>{
+      if(l.adminClosed || l.approved || l.rejected) return;
+      const n = String(l.staffName || "").trim(); if(!n) return;
+      const k = n.toLowerCase(), o = c.get(k) || { n, c: 0 }; o.c++; c.set(k, o);
+    }));
+    return Array.from(c.values()).sort((a,b)=> b.c - a.c).map(o=> o.n).join(", ");
+  };
+  const byUnit = new Map();
+  jobs.forEach(j=>{ const k = j.unitPath || ""; if(!byUnit.has(k)) byUnit.set(k, []); byUnit.get(k).push(j); });
+  const labels = new Map(allItems.map(u=> [u.unitPath, u.label]));
+  const paths = Array.from(byUnit.keys()).filter(p=> shownPaths.has(p)).sort((a,b)=> (treeOrder[a] ?? 1e9) - (treeOrder[b] ?? 1e9));
+  const tables = new Map();
+  paths.slice(0, limit).forEach(p=>{
+    const list = byUnit.get(p);
+    const full = String(labels.get(p) || list[0].unitLabel || p);
+    const segs = full.split(" / ");
+    const title = segs.length > 1 ? segs.slice(0,-1).join(" / ") : full;
+    if(!tables.has(title)) tables.set(title, { title, parentPath: p.split(">").slice(0,-1).join(">"), units: [], cols: new Map() });
+    const T = tables.get(title);
+    T.units.push({ path: p, label: segs[segs.length-1], jobs: list });
+    list.forEach(j=>{
+      const k = jn(j).toLowerCase(), order = Number(j.order || 0), col = T.cols.get(k);
+      if(!col) T.cols.set(k, { name: jn(j), order }); else col.order = Math.min(col.order, order);
+    });
+  });
+  if(!tables.size) return `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`;
+  const cell = "padding:6px 8px;border-bottom:1px solid var(--border);text-align:center;";
+  const head = "padding:7px 8px;background:#1B3A5C;color:#fff;font-size:11px;vertical-align:middle;";
+  const stick = "position:sticky;left:0;z-index:1;text-align:left;min-width:76px;max-width:130px;";
+  const legend = `<div class="meta" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:8px;">${[[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Awaiting approval"],[-1,"No such job"]].map(([v,t])=> `<span>${prTrackerSymbol(v)} ${t}</span>`).join("")}</div>`;
+  const html = Array.from(tables.values()).map(T=>{
+    const cols = Array.from(T.cols.entries()).sort((a,b)=> a[1].order - b[1].order || a[1].name.localeCompare(b[1].name));
+    const parent = prRemarks.get(T.parentPath);
+    const rows = T.units.map(u=>{
+      const rm = prRemarks.get(u.path), text = rm && rm.text ? rm.text : "";
+      const bg = text ? "#fff4e5" : "#fff";
+      const ink = text ? "color:#8a4a06;" : "";
+      return `<tr class="pr-report-item-card" data-report-item-path="${escapeHtml(u.path)}" style="cursor:pointer;background:${bg};${text ? "color:#1f2933;" : ""}">
+        <td style="${cell}${stick}background:${bg};font-weight:700;${text ? "color:#1f2933;" : "color:#1f2933;"}">${escapeHtml(u.label)}</td>
+        <td style="${cell}text-align:left;font-size:11px;min-width:80px;color:#4a5a6a;">${escapeHtml(tech(u.jobs))}</td>
+        ${cols.map(([k])=> `<td style="${cell}">${prTrackerSymbol(state(u.jobs.filter(j=> jn(j).toLowerCase() === k)))}</td>`).join("")}
+        <td style="${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${escapeHtml(text)}</td>
+      </tr>`;
+    }).join("");
+    return `<div style="margin-bottom:14px;">
+      <div class="card-title" style="margin:0 0 4px;">${escapeHtml(T.title)}</div>
+      ${parent && parent.text ? `<div class="meta" style="color:#8a4a06;background:#fff4e5;border-radius:6px;padding:4px 8px;margin-bottom:6px;">Remark: ${escapeHtml(parent.text)}</div>` : ""}
+      <div class="pr-tracker-scroll" data-table="${escapeHtml(T.title)}" style="overflow-x:auto;border:1px solid var(--border);border-radius:8px;">
+        <table style="border-collapse:separate;border-spacing:0;width:100%;font-size:12px;">
+          <thead><tr>
+            <th style="${head}${stick}">Item</th>
+            <th style="${head}text-align:left;">Technician</th>
+            ${cols.map(([,c])=> `<th style="${head}min-width:58px;max-width:90px;">${escapeHtml(c.name)}</th>`).join("")}
+            <th style="${head}text-align:left;">Remarks</th>
+          </tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div></div>`;
+  }).join("");
+  return legend + html;
+}
+
 function renderPrReportViewInner(){
   const box = $("prReportView");
   if(!box || !prTreeDoc) return;
@@ -7917,7 +8003,9 @@ function renderPrReportViewInner(){
   const modalEl = box.closest(".modal");
   const modalScrollTop = modalEl ? modalEl.scrollTop : 0;
   const itemListScrollTop = (document.getElementById("prReportItemPickerList") || {}).scrollTop || 0;
+  const trackerScroll = new Map([...box.querySelectorAll(".pr-tracker-scroll")].map(el=> [el.dataset.table, el.scrollLeft]));
   function restorePrReportScroll(){
+    box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ el.scrollLeft = trackerScroll.get(el.dataset.table) || 0; });
     if(modalEl) modalEl.scrollTop = modalScrollTop;
     const freshList = document.getElementById("prReportItemPickerList");
     if(freshList) freshList.scrollTop = itemListScrollTop;
@@ -8077,13 +8165,16 @@ function renderPrReportViewInner(){
     <div class="field">
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
-    <div class="section-label" style="margin-top:14px;">By item</div>
+    <div class="chips" style="margin-top:14px;">${[["list","By item"],["tracker","Tracker"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
+    <div class="section-label" style="margin-top:10px;">${prReportLayout==="tracker" ? "Detailed tracker" : "By item"}</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
-    ${locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
+    ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit)
+      : locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
     ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
     ${isAdmin ? `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>` : ""}
   `;
   prReportBindFilterControls(box);
+  box.querySelectorAll(".pr-report-layout").forEach(btn=> btn.addEventListener("click", ()=>{ prReportLayout = btn.dataset.layout; renderPrReportView(); }));
   const moreBtn = document.getElementById("prReportShowMoreBtn");
   if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 100; renderPrReportView(); });
   restorePrReportScroll();
