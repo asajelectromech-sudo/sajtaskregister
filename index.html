@@ -1138,12 +1138,14 @@ function hasStaffPermission(key){
 // Report returns to Fill Progress before the Progress Report itself closes.
 let modalStack = [];                  // ids of currently open modals, in the order opened (LIFO)
 let prMobileHistory = [];             // PR-internal steps; only meaningful while "prModal" is the top of modalStack
+let prReturnToReport = false;         // Fill Progress was opened by tapping a Tracker row: show "Back to Tracker"
+let prReportReturnState = null;       // scroll positions of the Completion Report when it was left
 let historyHandledInternally = false; // true while WE are driving a history.go()/back() ourselves, so the popstate handler below doesn't also process it
 
 function showModal(id){
   $(id).classList.add("show");
   modalStack.push(id);
-  if(id === "prModal") prMobileHistory = [{tab:"fill",path:[],jobId:null}];
+  if(id === "prModal"){ prMobileHistory = [{tab:"fill",path:[],jobId:null}]; prReturnToReport = false; prReportReturnState = null; }
   history.pushState({sajModalDepth: modalStack.length}, "", location.href);
 }
 function pushPrMobileStep(step){
@@ -1157,6 +1159,7 @@ function applyPrMobileStep(step){
   prSelectedPath = Array.isArray(step.path) ? step.path.slice() : [];
   prExpandedJobId = step.jobId || null;
   if(step.tab === "fill") renderPrFillView();
+  if(step.tab === "report") prRestoreReportReturn();
 }
 function hideModal(id){
   $(id).classList.remove("show");
@@ -6710,13 +6713,18 @@ function prRemarkDocId(unitPath){
   const ids = String(unitPath).split(">");
   return `${prCurrentProjectId}__${ids[ids.length - 1]}`;
 }
-async function prSaveRemark(unitPath, text){
+async function prSaveRemark(unitPath, text, important){
   const t = String(text || "").trim().slice(0, 300);
-  await setDoc(doc(db, "progressRemarks", prRemarkDocId(unitPath)), {
+  const data = {
     projectId: prCurrentProjectId, unitPath, text: t,
     updatedBy: currentUser ? (currentUser.email || null) : null,
     updatedAt: serverTimestamp()
-  });
+  };
+  // Only written when it matters, so ordinary remarks save exactly as before.
+  const had = (prRemarks.get(unitPath) || {}).important === true;
+  const imp = !!important && !!t;
+  if(imp || had) data.important = imp;
+  await setDoc(doc(db, "progressRemarks", prRemarkDocId(unitPath)), data);
 }
 
 // Admin-only line under Fill Progress and the Completion Report showing where the opening time goes.
@@ -6847,7 +6855,7 @@ function startPrListeners(){
 
   prRemarksUnsub = onSnapshot(query(collection(db, "progressRemarks"), where("projectId","==",prCurrentProjectId)), snap=>{
     const m = new Map();
-    snap.docs.forEach(d=>{ const x = d.data(); if(x.unitPath) m.set(x.unitPath, { text: x.text || "", by: x.updatedBy || "", at: x.updatedAt || null }); });
+    snap.docs.forEach(d=>{ const x = d.data(); if(x.unitPath) m.set(x.unitPath, { text: x.text || "", by: x.updatedBy || "", at: x.updatedAt || null, important: x.important === true }); });
     prRemarks = m;
     if(prBulkBusy > 0){ prRenderDirty = true; return; }
     if(prActiveTab === "fill") renderPrFillView();
@@ -6890,7 +6898,18 @@ function startPrListeners(){
 }
 
 // ---------- TABS ----------
+// Put the Completion Report back exactly where it was left (page position and each table's scroll).
+function prRestoreReportReturn(){
+  const st = prReportReturnState; if(!st) return;
+  const apply = ()=>{
+    const box = $("prReportView"), modalEl = box && box.closest(".modal");
+    if(modalEl) modalEl.scrollTop = st.modalTop;
+    box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = st.tables[el.dataset.table]; if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
+  };
+  apply(); setTimeout(apply, 60);
+}
 function prSetActiveTab(tab){
+  if(tab !== "fill") prReturnToReport = false;
   prActiveTab = tab;
   $("prTabs").querySelectorAll(".chip").forEach(c=> c.classList.toggle("active", c.getAttribute("data-pr-tab")===tab));
   $("prFillView").style.display = tab==="fill" ? "block" : "none";
@@ -6913,6 +6932,14 @@ $("prTabs").querySelectorAll(".chip").forEach(chip=>{
   });
 });
 
+// "Back to Tracker": returns to the Completion Report with the same filters, layout and scroll position.
+function prGoBackToTracker(){
+  const top = prMobileHistory[prMobileHistory.length - 1];
+  if(top && top.fromReport && prMobileHistory.length > 1){ history.back(); return; }   // same as the phone back button
+  prSetActiveTab("report");
+  prRestoreReportReturn();
+}
+
 // ---------- FILL PROGRESS TAB (tap-through location browser) ----------
 function renderPrFillViewInner(){
   if(!prTreeDoc) return;
@@ -6925,7 +6952,8 @@ function renderPrFillViewInner(){
   const children = prGetChildren(prSelectedPath);
   const labels = prPathLabels(prSelectedPath);
 
-  let html = `<div class="hint" style="margin-bottom:10px;">
+  let html = (prReturnToReport && !prSelectedPath.length) ? `<button type="button" class="btn btn-navy" id="prBackToTrackerBtn" style="width:100%;margin-bottom:10px;">&larr; Back to Tracker</button>` : "";
+  html += `<div class="hint" style="margin-bottom:10px;">
     <span class="pr-crumb" data-idx="-1" style="cursor:pointer;text-decoration:underline;">Top</span>
     ${labels.map((l,i)=> ` &rarr; <span class="pr-crumb" data-idx="${i}" style="cursor:pointer;text-decoration:underline;">${escapeHtml(l)}</span>`).join("")}
   </div>`;
@@ -6934,9 +6962,13 @@ function renderPrFillViewInner(){
   const remarkPath = prSelectedPath.join(">");
   if(prSelectedPath.length){
     const cur = prRemarks.get(remarkPath);
-    html += `<div class="card" style="margin-bottom:10px;border-left:4px solid #b45309;"><div class="card-body">
+    html += `${prReturnToReport ? `<button type="button" class="btn btn-navy" id="prBackToTrackerBtn" style="width:100%;margin-bottom:10px;">&larr; Back to Tracker</button>` : ""}
+    <div class="card" style="margin-bottom:10px;border-left:4px solid ${cur && cur.important ? "#b91c1c" : "#b45309"};"><div class="card-body">
       <div class="section-label" style="margin:0 0 6px;">Remark for ${escapeHtml(labels[labels.length-1] || "")}</div>
       <textarea id="prItemRemarkInput" rows="2" maxlength="300" placeholder="Add a remark (e.g. room locked, waiting for material)..." style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;font-size:14px;">${escapeHtml(cur ? cur.text : "")}</textarea>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;font-weight:700;color:#b91c1c;cursor:pointer;">
+        <input type="checkbox" id="prItemRemarkImportant" ${cur && cur.important ? "checked" : ""} style="width:18px;height:18px;" /> &#9888; Mark as important
+      </label>
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">
         <button type="button" class="btn btn-navy" id="prItemRemarkSaveBtn" style="padding:6px 14px;">Save remark</button>
         <button type="button" class="btn btn-red" id="prItemRemarkDeleteBtn" style="padding:6px 14px;" disabled>Delete remark</button>
@@ -6950,7 +6982,7 @@ function renderPrFillViewInner(){
       const rm = prRemarks.get([...prSelectedPath, n.id].join(">"));
       return `
       <div class="card" style="cursor:pointer;" data-drill-id="${n.id}">
-        <div class="card-body"><p class="card-title">${escapeHtml(n.label)}</p>${rm && rm.text ? `<div class="meta" style="color:#8a4a06;background:#fff4e5;border-radius:6px;padding:4px 8px;margin-top:6px;">${escapeHtml(rm.text)}</div>` : ""}</div>
+        <div class="card-body"><p class="card-title">${escapeHtml(n.label)}</p>${rm && rm.text ? (rm.important ? `<div class="meta" style="color:#991b1b;background:#fde8e8;font-weight:700;border-radius:6px;padding:4px 8px;margin-top:6px;">&#9888; ${escapeHtml(rm.text)}</div>` : `<div class="meta" style="color:#8a4a06;background:#fff4e5;border-radius:6px;padding:4px 8px;margin-top:6px;">${escapeHtml(rm.text)}</div>`) : ""}</div>
       </div>`;
     }).join("");
   } else if(!prSelectedPath.length){
@@ -6963,18 +6995,25 @@ function renderPrFillViewInner(){
   const oldRm = document.getElementById("prItemRemarkInput");
   const keepRm = (oldRm && document.activeElement === oldRm) ? { v: oldRm.value, s: oldRm.selectionStart } : null;
   box.innerHTML = html;
+  const topBack = document.getElementById("prBackToTrackerBtn");
+  if(topBack && !document.getElementById("prItemRemarkInput")) topBack.addEventListener("click", prGoBackToTracker);
   const rmIn = document.getElementById("prItemRemarkInput");
   if(rmIn){
     if(keepRm){ rmIn.value = keepRm.v; rmIn.focus(); try{ rmIn.setSelectionRange(keepRm.s, keepRm.s); }catch(e){} }
     const saveRm = async ()=>{
-      const v = rmIn.value.trim(), saved = (prRemarks.get(remarkPath) || {}).text || "";
-      if(v === saved) return;
+      const v = rmIn.value.trim(), cur0 = prRemarks.get(remarkPath) || {}, saved = cur0.text || "";
+      const impBox = document.getElementById("prItemRemarkImportant");
+      const imp = !!(impBox && impBox.checked);
+      if(v === saved && imp === (cur0.important === true)) return;
       try{
-        await prSaveRemark(remarkPath, v);
+        await prSaveRemark(remarkPath, v, imp);
         const meta = document.getElementById("prItemRemarkMeta"); if(meta) meta.textContent = "Saved";
       }catch(err){ console.error(err); alert("Could not save the remark. Check your connection and try again."); }
     };
     document.getElementById("prItemRemarkSaveBtn").addEventListener("click", saveRm);
+    document.getElementById("prItemRemarkImportant").addEventListener("change", ()=>{ if(rmIn.value.trim()) saveRm(); });
+    const backBtn = document.getElementById("prBackToTrackerBtn");
+    if(backBtn) backBtn.addEventListener("click", prGoBackToTracker);
     rmIn.addEventListener("change", saveRm);
     // Delete remark is available only while the box has text.
     const delBtn = document.getElementById("prItemRemarkDeleteBtn");
@@ -6990,7 +7029,8 @@ function renderPrFillViewInner(){
       rmIn.value = ""; syncDel();
       if(!saved) return;   // typed but never saved: just clear the box
       try{
-        await prSaveRemark(remarkPath, "");
+        await prSaveRemark(remarkPath, "", false);
+        const ib = document.getElementById("prItemRemarkImportant"); if(ib) ib.checked = false;
         const meta = document.getElementById("prItemRemarkMeta"); if(meta) meta.textContent = "Deleted";
       }catch(err){ console.error(err); rmIn.value = typed; syncDel(); alert("Could not delete the remark. Check your connection and try again."); }
     });
@@ -7987,19 +8027,20 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
     const parent = prRemarks.get(T.parentPath);
     const rows = T.units.map(u=>{
       const rm = prRemarks.get(u.path), text = rm && rm.text ? rm.text : "";
-      const bg = text ? "#fff4e5" : "#fff";
-      const ink = text ? "color:#8a4a06;" : "";
-      return `<tr class="pr-report-item-card" data-report-item-path="${escapeHtml(u.path)}" style="cursor:pointer;background:${bg};${text ? "color:#1f2933;" : ""}">
+      const imp = !!(text && rm.important);
+      const bg = imp ? "#fde8e8" : text ? "#fff4e5" : "#fff";
+      const ink = imp ? "color:#b91c1c;font-weight:700;" : text ? "color:#8a4a06;" : "";
+      return `<tr class="pr-report-item-card${imp ? " pr-remark-important" : ""}" data-report-item-path="${escapeHtml(u.path)}" style="cursor:pointer;background:${bg};${text ? "color:#1f2933;" : ""}">
         <td style="${cell}${stick}background:${bg};font-weight:700;${text ? "color:#1f2933;" : "color:#1f2933;"}">${escapeHtml(u.label)}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:80px;color:#4a5a6a;">${escapeHtml(tech(u.jobs))}</td>
         ${cols.map(([k])=> `<td style="${cell}">${prTrackerSymbol(state(u.jobs.filter(j=> jn(j).toLowerCase() === k)))}</td>`).join("")}
-        <td style="${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${escapeHtml(text)}</td>
+        <td style="${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${imp ? "&#9888; " : ""}${escapeHtml(text)}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:170px;color:#1f2933;">${escapeHtml(prLatestNote(u.jobs))}</td>
       </tr>`;
     }).join("");
     return `<div style="margin-bottom:14px;">
       <div class="card-title" style="margin:0 0 4px;">${escapeHtml(T.title)}</div>
-      ${parent && parent.text ? `<div class="meta" style="color:#8a4a06;background:#fff4e5;border-radius:6px;padding:4px 8px;margin-bottom:6px;">Remark: ${escapeHtml(parent.text)}</div>` : ""}
+      ${parent && parent.text ? `<div class="meta" style="${parent.important ? "color:#991b1b;background:#fde8e8;font-weight:700;" : "color:#8a4a06;background:#fff4e5;"}border-radius:6px;padding:4px 8px;margin-bottom:6px;">${parent.important ? "&#9888; " : ""}Remark: ${escapeHtml(parent.text)}</div>` : ""}
       <div class="pr-tracker-scroll" data-table="${escapeHtml(T.title)}" style="overflow:auto;max-height:65vh;border:1px solid var(--border);border-radius:8px;">
         <table style="border-collapse:separate;border-spacing:0;width:100%;font-size:12px;">
           <thead><tr>
@@ -8099,6 +8140,10 @@ function renderPrReportViewInner(){
     return;
   }
 
+  let importantCount = 0;
+  prRemarks.forEach((r, p)=>{
+    if(r.important && r.text && scopedJobs.some(j=> j.unitPath === p || String(j.unitPath).startsWith(p + ">"))) importantCount++;
+  });
   const totalJobs = scopedJobs.length;
   const doneN = scopedJobs.filter(j=> j.status==="done").length;
   const submittedN = scopedJobs.filter(j=> j.status==="submitted").length;
@@ -8189,6 +8234,7 @@ function renderPrReportViewInner(){
     <div class="field">
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
+    ${importantCount ? `<button type="button" id="prImportantBanner" style="width:100%;margin-top:12px;text-align:left;background:#fde8e8;color:#991b1b;border:1px solid #e08a8a;border-left:4px solid #b91c1c;border-radius:8px;padding:9px 12px;font-weight:700;font-size:13px;cursor:pointer;">&#9888; ${importantCount} important remark${importantCount>1?"s":""} &mdash; tap to view</button>` : ""}
     <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
     <div class="section-label" style="margin-top:10px;">${prReportLayout==="tracker" ? "Detailed tracker" : "By item"}</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
@@ -8198,6 +8244,12 @@ function renderPrReportViewInner(){
     ${isAdmin ? `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>` : ""}
   `;
   prReportBindFilterControls(box);
+  const impBanner = document.getElementById("prImportantBanner");
+  if(impBanner) impBanner.addEventListener("click", ()=>{
+    if(prReportLayout !== "tracker"){ prReportLayout = "tracker"; renderPrReportView(); }
+    const row = document.querySelector("#prReportView tr.pr-remark-important") || document.querySelector("#prReportView .pr-tracker-scroll");
+    if(row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+  });
   box.querySelectorAll(".pr-report-layout").forEach(btn=> btn.addEventListener("click", ()=>{ prReportLayout = btn.dataset.layout; renderPrReportView(); }));
   const moreBtn = document.getElementById("prReportShowMoreBtn");
   if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 100; renderPrReportView(); });
@@ -8219,11 +8271,17 @@ function renderPrReportViewInner(){
   box.querySelectorAll(".pr-report-item-card").forEach(card=>{
     card.addEventListener("click", ()=>{
       const path = card.getAttribute("data-report-item-path");
+      const mEl = box.closest(".modal");
+      prReportReturnState = { modalTop: mEl ? mEl.scrollTop : 0, tables: {} };
+      box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ prReportReturnState.tables[el.dataset.table] = [el.scrollLeft, el.scrollTop]; });
       prSelectedPath = path ? path.split(">") : [];
       const unitJobs = (byLoc[path] && byLoc[path].jobs) || [];
       const matchedJob = searchActive ? unitJobs[0] : null;
       prExpandedJobId = matchedJob ? matchedJob.id : null;
+      prReturnToReport = true;
       prSetActiveTab("fill");
+      prReturnToReport = true;
+      pushPrMobileStep({ tab:"fill", path: prSelectedPath.slice(), jobId: prExpandedJobId, fromReport: true });
       renderPrFillView();
       if(matchedJob){
         // The unit can have a long checklist (a dozen-plus jobs) — scroll
@@ -8465,7 +8523,7 @@ function prPdfManagementPages(pdf, jobs, ctx){
     if(areas.size > 16){ pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`+ ${areas.size - 16} more area(s)`, M, y+4); pdf.setTextColor(INK); y += 14; }
   }
   // ---- remarks highlighted for management ----
-  const remarkList = ctx.remarks || [];
+  const drawRemarkBox = (remarkList, heading, K)=>{
   if(remarkList.length){
     const shown = remarkList.slice(0, 14);
     pdf.setFont(undefined,"normal"); pdf.setFontSize(8.5);
@@ -8476,19 +8534,24 @@ function prPdfManagementPages(pdf, jobs, ctx){
     const hs = ents.map(e=> Math.max(e.lab.length, e.txt.length) * 10.5 + 8);
     const boxH = 32 + hs.reduce((a, b)=> a + b, 0) + (remarkList.length > shown.length ? 14 : 0);
     y = need(y + 4, boxH + 6);
-    pdf.setFillColor("#FFF4E5"); pdf.setDrawColor("#E0A458"); pdf.rect(M, y, W, boxH, "FD");
-    pdf.setFillColor("#B45309"); pdf.rect(M, y, 4, boxH, "F");
-    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor("#8A4A06"); pdf.text(`Remarks to note (${remarkList.length})`, M + 14, y + 19);
+    pdf.setFillColor(K.fill); pdf.setDrawColor(K.stroke); pdf.rect(M, y, W, boxH, "FD");
+    pdf.setFillColor(K.bar); pdf.rect(M, y, 4, boxH, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(K.ink); pdf.text(`${heading} (${remarkList.length})`, M + 14, y + 19);
     let ry = y + 32;
     ents.forEach((e, i)=>{
-      pdf.setDrawColor("#F0D9A8"); pdf.line(M + 12, ry - 4, M + W - 12, ry - 4);
+      pdf.setDrawColor(K.line); pdf.line(M + 12, ry - 4, M + W - 12, ry - 4);
       pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(e.lab, M + 14, ry + 6);
       pdf.setFont(undefined,"normal"); pdf.text(e.txt, M + 214, ry + 6);
       ry += hs[i];
     });
-    if(remarkList.length > shown.length){ pdf.setFontSize(8); pdf.setTextColor("#8A4A06"); pdf.text(`+ ${remarkList.length - shown.length} more remark(s) - see the tracker pages`, M + 14, ry + 6); }
+    if(remarkList.length > shown.length){ pdf.setFontSize(8); pdf.setTextColor(K.ink); pdf.text(`+ ${remarkList.length - shown.length} more remark(s) - see the tracker pages`, M + 14, ry + 6); }
     pdf.setTextColor(INK); pdf.setDrawColor(LINE);
+    y += boxH + 8;
   }
+  };
+  const allRemarks = ctx.remarks || [];
+  drawRemarkBox(allRemarks.filter(r=> r.important), "IMPORTANT remarks", { fill:"#FDE8E8", stroke:"#E08A8A", bar:"#B91C1C", ink:"#991B1B", line:"#F2C1C1" });
+  drawRemarkBox(allRemarks.filter(r=> !r.important), "Remarks to note", { fill:"#FFF4E5", stroke:"#E0A458", bar:"#B45309", ink:"#8A4A06", line:"#F0D9A8" });
   pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY);
   pdf.text(ctx.footer || "Detailed pages follow after the summary pages.", M, 815);
 
@@ -8822,10 +8885,11 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         let yy = 68;
         const pr = remarks.get(T.parentPath);
         if(pr && pr.text){
-          const lines = pdf.splitTextToSize("Remark: " + pr.text, W - 20).slice(0, 2);
+          const lines = pdf.splitTextToSize((pr.important ? "IMPORTANT - " : "") + "Remark: " + pr.text, W - 20).slice(0, 2);
           const h = lines.length * 9 + 8;
-          pdf.setFillColor("#FFF4E5"); pdf.setDrawColor("#E0A458"); pdf.rect(M, yy - 8, W, h, "FD"); pdf.setFillColor(C_PROG); pdf.rect(M, yy - 8, 3, h, "F");
-          pdf.setFont(undefined,"bold"); pdf.setFontSize(8); pdf.setTextColor("#8A4A06"); pdf.text(lines, M + 10, yy + 1);
+          const pImp = !!pr.important;
+          pdf.setFillColor(pImp ? "#FDE8E8" : "#FFF4E5"); pdf.setDrawColor(pImp ? "#E08A8A" : "#E0A458"); pdf.rect(M, yy - 8, W, h, "FD"); pdf.setFillColor(pImp ? "#B91C1C" : C_PROG); pdf.rect(M, yy - 8, 3, h, "F");
+          pdf.setFont(undefined,"bold"); pdf.setFontSize(8); pdf.setTextColor(pImp ? "#991B1B" : "#8A4A06"); pdf.text(lines, M + 10, yy + 1);
           yy += h + 6; pdf.setDrawColor(LINE);
         }
         legend(yy + 4); yy += 18;
@@ -8856,7 +8920,8 @@ function prPdfTrackerPages(pdf, jobs, ctx){
       T.units.forEach((u, idx)=>{
         const rm = remarks.get(u.path), rmText = rm && rm.text ? rm.text : "";
         pdf.setFont(undefined,"bold"); pdf.setFontSize(6.8);
-        const rmLines = rmText ? pdf.splitTextToSize(rmText, remW - 8).slice(0, 2) : [];
+        const rmImp = !!(rmText && rm.important);
+        const rmLines = rmText ? pdf.splitTextToSize((rmImp ? "! " : "") + rmText, remW - 8).slice(0, 2) : [];
         const tech = techOf(u.jobs);
         pdf.setFont(undefined,"normal");
         const techLines = tech ? pdf.splitTextToSize(tech, techW - 6).slice(0, 2) : [];
@@ -8866,14 +8931,14 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         if(noteLines.length > 3){ noteLines = noteLines.slice(0, 3); noteLines[2] = noteLines[2].replace(/.{3}$/, "") + "..."; }
         const rowH = noteLines.length > 2 ? 28 : (rmLines.length > 1 || techLines.length > 1 || noteLines.length > 1) ? 22 : 16;
         if(y + rowH > PH - 28) y = pageTop();
-        pdf.setFillColor(rmText ? "#FFF4E5" : (idx % 2 === 0 ? "#F3F5F7" : "#FFFFFF")); pdf.rect(x0, y, W, rowH, "F");
+        pdf.setFillColor(rmImp ? "#FDE8E8" : rmText ? "#FFF4E5" : (idx % 2 === 0 ? "#F3F5F7" : "#FFFFFF")); pdf.rect(x0, y, W, rowH, "F");
         pdf.setDrawColor("#E6EAEE"); pdf.line(x0, y + rowH, x0 + W, y + rowH);
         const cy = y + rowH / 2;
         pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); pdf.setTextColor(GREY); pdf.text(String(idx + 1), x0 + slW / 2, cy + 2.3, { align: "center" });
         pdf.setFont(undefined,"bold"); pdf.setFontSize(7.3); pdf.setTextColor(INK); pdf.text(trunc(u.label, roomW - 8), xRoom + 5, cy + 2.5);
         pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); if(techLines.length) pdf.text(techLines, xTech + 4, cy + 2.3 - (techLines.length - 1) * 3.4);
         chunk.forEach((k, i)=> sym(xCols + i * cw + cw / 2, cy, stateOf(u.jobs.filter(j=> jn(j).toLowerCase() === k))));
-        if(rmLines.length){ pdf.setFont(undefined,"bold"); pdf.setFontSize(6.8); pdf.setTextColor("#8A4A06"); pdf.text(rmLines, xRem + 6, cy + 2.3 - (rmLines.length - 1) * 3.4); pdf.setTextColor(INK); }
+        if(rmLines.length){ pdf.setFont(undefined,"bold"); pdf.setFontSize(6.8); pdf.setTextColor(rmImp ? "#B91C1C" : "#8A4A06"); pdf.text(rmLines, xRem + 6, cy + 2.3 - (rmLines.length - 1) * 3.4); pdf.setTextColor(INK); }
         if(noteLines.length){ pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); pdf.text(noteLines, noteX + 6, cy + 2.3 - (noteLines.length - 1) * 3.4); }
         y += rowH;
       });
@@ -8942,7 +9007,7 @@ async function prDownloadPdf(sections){
     if(!r.text || !labelsByPath.has(p)) return;
     if(!scopedJobs.some(j=> j.unitPath === p || String(j.unitPath).startsWith(p + ">"))) return;
     remarkMap.set(p, r);
-    remarkList.push({ path: p, label: labelsByPath.get(p), text: r.text, by: r.by, date: (r.at && r.at.toDate) ? r.at.toDate().toLocaleDateString("en-GB") : "" });
+    remarkList.push({ path: p, label: labelsByPath.get(p), text: r.text, important: !!r.important, by: r.by, date: (r.at && r.at.toDate) ? r.at.toDate().toLocaleDateString("en-GB") : "" });
   });
   remarkList.sort((a, b)=> (treeOrderIndex[a.path] ?? Infinity) - (treeOrderIndex[b.path] ?? Infinity));
   const pdfCtx = {
