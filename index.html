@@ -8086,6 +8086,7 @@ function renderPrReportViewInner(){
       <div class="field" style="flex:1;"><label>From date</label><input type="date" id="prReportDateFrom" value="${escapeHtml(prReportDateFrom)}" /></div>
       <div class="field" style="flex:1;"><label>To date</label><input type="date" id="prReportDateTo" value="${escapeHtml(prReportDateTo)}" /></div>
     </div>
+    ${dateFilterActive ? `<button type="button" class="btn btn-light" id="prReportClearDatesBtn" style="width:100%;margin:-4px 0 10px;">&#10005; Clear dates</button>` : ""}
     <div class="field">
       <label>Star rating</label>
       <div class="chips" style="margin-top:4px;">${[0,1,2,3,4,5].map(n=>`<button type="button" class="chip pr-report-rating-filter${prReportRatingFilter===n?' active':''}" data-rating-filter="${n}">${n===0?'All ratings':`${'★'.repeat(n)} ${n}/5`}</button>`).join('')}</div>
@@ -8271,6 +8272,8 @@ function prReportBindFilterControls(box){
       renderPrReportView();
     });
   });
+  const clearDates = document.getElementById("prReportClearDatesBtn");
+  if(clearDates) clearDates.addEventListener("click", ()=>{ prReportDateFrom = ""; prReportDateTo = ""; renderPrReportView(); });
   const fromInput = document.getElementById("prReportDateFrom");
   if(fromInput) fromInput.addEventListener("change", ()=>{ prReportDateFrom = fromInput.value; renderPrReportView(); });
   const toInput = document.getElementById("prReportDateTo");
