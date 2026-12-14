@@ -866,13 +866,14 @@
     <button class="close-x" data-close="prModal">&times;</button>
     <h2 id="prTitle">Project Progress Report</h2>
     <div class="chips" id="prTabs">
-      <button class="chip active" data-pr-tab="fill">Report Entry</button>
-      <button class="chip" data-pr-tab="report">Completion Report</button>
+      <button class="chip active" data-pr-tab="fill">Job Update</button>
+      <button class="chip" data-pr-tab="report">Job Status</button>
       <button class="chip" data-pr-tab="notif">Notifications<span id="prNotifTabBadge"></span></button>
     </div>
     <div class="toolbar" id="prCustomizeRow" style="display:none;">
       <button class="btn btn-navy" id="prCustomizeBtn" style="width:100%;">Customize (admin)</button>
     </div>
+    <div id="prMsgBox" style="display:none;"></div>
     <div id="prFillView"></div>
     <div id="prReportView" style="display:none;"></div>
     <div id="prNotifView" style="display:none;"></div>
@@ -6607,7 +6608,8 @@ function prPdfFinish(pdf, hasMgmt){
 }
 let prLoadT0 = 0, prLoadInfo = null, prTreeSecs = null, prLastDrawMs = null;   // admin-only timing line (Fill Progress + Completion Report)
 let prRemarks = new Map();       // unitPath -> { text, by, at }  (item remarks, writable by any signed-in user)
-let prRemarksUnsub = null;
+let prRemarksUnsub = null, prMsgUnsub = null;
+let prMgmtMessage = { text: "", by: "", at: null };
 let prJobsRaw = [];              // every progressJobs doc of the open project, including leftovers from deleted items
 let prNotifSelectMode = false;   // true while picking multiple assignment notifications to combine into one downloadable image
 let prNotifSelectedIds = new Set();
@@ -6850,6 +6852,7 @@ function openProgressReport(projectId, projectName){
 
 function prCleanupListeners(){
   if(prRemarksUnsub){ prRemarksUnsub(); prRemarksUnsub = null; }
+  if(prMsgUnsub){ prMsgUnsub(); prMsgUnsub = null; }
   if(prTreeListenerUnsub){ prTreeListenerUnsub(); prTreeListenerUnsub = null; }
   if(prJobsListenerUnsub){ prJobsListenerUnsub(); prJobsListenerUnsub = null; }
 }
@@ -6862,7 +6865,16 @@ function startPrListeners(){
   prJobsRaw = [];
   prJobs = [];
   prRemarks = new Map();
+  prMgmtMessage = { text: "", by: "", at: null };
   prLoadT0 = performance.now(); prLoadInfo = null; prTreeSecs = null; prLastDrawMs = null;
+
+  prMsgUnsub = onSnapshot(doc(db, "progressMessages", prCurrentProjectId), snap=>{
+    const x = snap.exists() ? snap.data() : {};
+    prMgmtMessage = { text: String(x.text || ""), by: x.updatedBy || "", at: x.updatedAt || null };
+    prRenderMsgBox();
+    if(prBulkBusy > 0){ prRenderDirty = true; return; }
+    prScheduleRender();
+  }, err=> console.error("progressMessages listener:", err));
 
   prRemarksUnsub = onSnapshot(query(collection(db, "progressRemarks"), where("projectId","==",prCurrentProjectId)), snap=>{
     const m = new Map();
@@ -6908,6 +6920,46 @@ function startPrListeners(){
   }, err=> console.error("progressJobs listener:", err));
 }
 
+// ---------- Key Message (admin writes it; prints on the PDF main page and shows at the top of the Completion Report) ----------
+function prRenderMsgBox(){
+  const box = $("prMsgBox"); if(!box) return;
+  box.style.display = (isAdmin && prActiveTab === "fill") ? "block" : "none";
+  if(!isAdmin) return;
+  const tx = document.getElementById("prMsgText");
+  if(tx && box.contains(tx) && document.activeElement === tx) return;   // never wipe what is being typed
+  const cur = prMgmtMessage;
+  const when = cur.at && cur.at.toDate ? cur.at.toDate().toLocaleDateString("en-GB", { day:"numeric", month:"short", year:"numeric" }) : "";
+  box.innerHTML = `<div class="card" style="margin-bottom:10px;border-left:4px solid var(--navy,#1B3A5C);"><div class="card-body">
+    <div class="section-label" style="margin:0 0 6px;">Key Message (printed on the PDF main page)</div>
+    <textarea id="prMsgText" rows="3" maxlength="1000" placeholder="Type a message for the client's management. It appears on the PDF main page and at the top of the Completion Report." style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;">${escapeHtml(cur.text)}</textarea>
+    <div class="meta" id="prMsgCount" style="margin:4px 0;">${cur.text.length} / 1000 characters</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-navy" id="prMsgSave" style="flex:1;padding:6px 14px;">Save message</button>
+      <button type="button" class="btn btn-red" id="prMsgDelete" style="flex:1;padding:6px 14px;" ${cur.text ? "" : "disabled"}>Delete message</button>
+    </div>
+    <div class="meta" style="margin-top:6px;">${cur.text ? `Last saved by ${escapeHtml(String(cur.by||"").split("@")[0])}${when ? " on " + when : ""}` : "No message set. Nothing extra prints on the PDF."}</div>
+  </div></div>`;
+  const inp = $("prMsgText"), del = $("prMsgDelete");
+  inp.addEventListener("input", ()=>{ $("prMsgCount").textContent = inp.value.length + " / 1000 characters"; del.disabled = !inp.value.trim() && !cur.text; });
+  $("prMsgSave").addEventListener("click", async ()=>{
+    const text = inp.value.trim().slice(0, 1000);
+    try{
+      if(!text){ await deleteDoc(doc(db, "progressMessages", prCurrentProjectId)); }
+      else await setDoc(doc(db, "progressMessages", prCurrentProjectId), { projectId: prCurrentProjectId, text, updatedBy: currentUser.email, updatedAt: serverTimestamp() });
+    }catch(err){ console.error(err); alert("Could not save the message. Check your connection and try again."); }
+  });
+  del.addEventListener("click", async ()=>{
+    if(!confirm("Delete this message?")) return;
+    try{ await deleteDoc(doc(db, "progressMessages", prCurrentProjectId)); }
+    catch(err){ console.error(err); alert("Could not delete the message. Check your connection and try again."); }
+  });
+}
+function prMsgViewHtml(){
+  if(!isAdmin) return "";
+  const t = String(prMgmtMessage.text || "").trim(); if(!t) return "";
+  return `<div style="border-left:4px solid #1B3A5C;background:#f3f6fa;border-radius:6px;padding:9px 12px;margin-bottom:12px;"><div style="font-weight:700;color:#1B3A5C;font-size:13px;">Key Message</div><div style="margin-top:3px;white-space:pre-wrap;font-size:13px;">${escapeHtml(t)}</div></div>`;
+}
+
 // ---------- TABS ----------
 // Put the Completion Report back exactly where it was left (page position and each table's scroll).
 function prRestoreReportReturn(){
@@ -6927,6 +6979,7 @@ function prSetActiveTab(tab){
   $("prFillView").style.display = tab==="fill" ? "block" : "none";
   $("prReportView").style.display = tab==="report" ? "block" : "none";
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
+  prRenderMsgBox();
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
   if(tab==="fill"){ if(prFillMode==="overview") renderPrFillView(); else renderPrJobsChecklist(); }
@@ -6955,7 +7008,7 @@ function prGoBackToTracker(){
 // ---------- REPORT ENTRY: "Job Overview" (matrix with quick edit) ----------
 let prOvFilter = new Set(), prOvImportant = false, prOvSearch = "", prOvLimit = 40;
 function prFillSwitchHtml(){
-  return `<div class="chips" style="margin-bottom:10px;">${[["update","Job Update"],["overview","Job Overview"]].map(([k,t])=> `<button type="button" class="chip pr-fill-mode${prFillMode===k?' active':''}" data-mode="${k}">${t}</button>`).join("")}</div>`;
+  return `<div class="chips" style="margin-bottom:10px;">${[["update","By Location"],["overview","Job Overview"]].map(([k,t])=> `<button type="button" class="chip pr-fill-mode${prFillMode===k?' active':''}" data-mode="${k}">${t}</button>`).join("")}</div>`;
 }
 function prOvJobs(){
   let jobs = prJobs.slice();
@@ -6978,7 +7031,7 @@ function prOvDrawTable(){
   const allItems = prFlattenTree();
   const order = {}; allItems.forEach((u,i)=>{ order[u.unitPath] = i; });
   const paths = new Set(jobs.map(j=> j.unitPath));
-  holder.innerHTML = jobs.length ? prTrackerHtml(jobs, paths, order, allItems, prOvLimit) + (paths.size > prOvLimit ? `<button type="button" class="btn btn-light" id="prOvMore" style="width:100%;margin-top:8px;">Show more</button>` : "")
+  holder.innerHTML = jobs.length ? prTrackerHtml(jobs, paths, order, allItems, prOvLimit, true) + (paths.size > prOvLimit ? `<button type="button" class="btn btn-light" id="prOvMore" style="width:100%;margin-top:8px;">Show more</button>` : "")
     : `<div class="hint" style="padding:14px 0;">No jobs match this filter.</div>`;
   holder.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = keep.get(el.dataset.table); if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
 }
@@ -6997,7 +7050,7 @@ function prRenderOverview(){
     <div class="chips" style="margin-bottom:8px;">${chips}</div>
     <div class="field" style="display:flex;gap:6px;"><input type="text" id="prOvSearch" placeholder="Search item, job, staff, note or remark..." value="${escapeHtml(prOvSearch)}" style="flex:1;padding:8px;border:1px solid var(--border);border-radius:8px;" />${any ? `<button type="button" class="btn btn-ghost" id="prOvClear" style="flex:none;padding:4px 10px;font-size:12px;">Clear</button>` : ""}</div>
     <div id="prOvTable"></div>
-    <div class="meta" style="margin:8px 0;">Tap a symbol to update that job &middot; tap Remarks to add or edit a remark &middot; tap the item name to open it in Job Update.</div>`;
+    <div class="meta" style="margin:8px 0;">Tap a symbol to update that job &middot; tap Remarks to add or edit a remark &middot; tap the item name to open it in By Location.</div>`;
   prOvDrawTable();
   box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = keep.get(el.dataset.table); if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
   if(modalEl) modalEl.scrollTop = top;
@@ -8165,7 +8218,7 @@ function prLatestNote(jobs){
 }
 
 // jobs = what the cells show (item + date filters). shownPaths = items that pass the status / search / rating filters.
-function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
+function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick){
   const jn = j=> String(j.jobLabel || "").trim() || "(unnamed)";
   const state = list=>{
     if(!list.length) return -1;
@@ -8220,9 +8273,9 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
         ${cols.map(([k])=>{
           const list = u.jobs.filter(j=> jn(j).toLowerCase() === k);
           const pick = list.find(j=> j.status !== "done") || list[0];
-          return `<td style="${cell}${pick ? "cursor:pointer;" : ""}" ${pick ? `data-qjob="${escapeHtml(pick.id)}"` : ""}>${prTrackerSymbol(state(list))}</td>`;
+          return `<td style="${cell}${pick && quick ? "cursor:pointer;" : ""}" ${pick && quick ? `data-qjob="${escapeHtml(pick.id)}"` : ""}>${prTrackerSymbol(state(list))}</td>`;
         }).join("")}
-        <td data-qremark="${escapeHtml(u.path)}" style="cursor:pointer;${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${imp ? "&#9888; " : ""}${text ? escapeHtml(text) : `<span style="color:#b8c0c8;">+ add</span>`}</td>
+        <td ${quick ? `data-qremark="${escapeHtml(u.path)}"` : ""} style="${quick ? "cursor:pointer;" : ""}${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${imp ? "&#9888; " : ""}${text ? escapeHtml(text) : `<span style="color:#b8c0c8;">+ add</span>`}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:170px;color:#1f2933;">${escapeHtml(prLatestNote(u.jobs))}</td>
       </tr>`;
     }).join("");
@@ -8298,7 +8351,7 @@ function renderPrReportViewInner(){
     prJobs.some(j=> j.unitPath === u.unitPath && (j.jobLabel||"").toLowerCase().includes(itemSearchTerm))
   ) : allItems;
 
-  const itemPickerHtml = `
+  const itemPickerHtml = prMsgViewHtml() + `
     <div class="field">
       <label>Item${itemFilterLabel ? ` — showing ${escapeHtml(itemFilterLabel)} and sub-items` : ""}</label>
       <button type="button" class="btn btn-light" id="prReportItemPickerBtn" style="width:100%;text-align:left;">${escapeHtml(itemButtonLabel)} ${prReportItemPickerOpen ? "▲" : "▼"}</button>
@@ -8430,7 +8483,7 @@ function renderPrReportViewInner(){
     <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
     <div class="section-label" style="margin-top:10px;">${prReportLayout==="tracker" ? "Detailed tracker" : "By item"}</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
-    ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit)
+    ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit, isAdmin)
       : locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
     ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
     ${isAdmin ? `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>` : ""}
@@ -8664,6 +8717,15 @@ function prPdfManagementPages(pdf, jobs, ctx){
 
   // ================= PAGE 1 =================
   let y = header("MANAGEMENT SUMMARY");
+  if(ctx.message){
+    y = title("Key Message", y + 2);
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(10); pdf.setTextColor(INK);
+    const mLines = pdf.splitTextToSize(ctx.message, W);
+    pdf.text(mLines, M, y + 2);
+    y += mLines.length * 12.5 + 4;
+    pdf.setDrawColor(NAVY); pdf.setLineWidth(0.8); pdf.line(M, y, M+W, y); pdf.setLineWidth(0.5);
+    y += 14;
+  }
   const kp = [
     [all.total, "Total jobs", "all items", NAVY],
     [all.done, "Completed", pctOf(all.done), COL.done],
@@ -9219,6 +9281,7 @@ async function prDownloadPdf(sections){
   const pdfCtx = {
     project: prCurrentProjectName,
     generated: new Date().toLocaleString("en-GB"),
+    message: String(prMgmtMessage.text || "").trim(),
     scopeNote: [itemFilterLabel ? `Item(s): ${itemFilterLabel}` : "", dateFilterLabel ? `Date filter: ${dateFilterLabel}` : ""].filter(Boolean).join("   |   "),
     from: prReportDateFrom || "", to: prReportDateTo || "",
     order: treeOrderIndex, labels: labelsByPath, remarks: remarkList, vital: prVitalNames(),
