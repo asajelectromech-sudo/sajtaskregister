@@ -866,7 +866,7 @@
     <button class="close-x" data-close="prModal">&times;</button>
     <h2 id="prTitle">Project Progress Report</h2>
     <div class="chips" id="prTabs">
-      <button class="chip active" data-pr-tab="fill">Fill Progress</button>
+      <button class="chip active" data-pr-tab="fill">Report Entry</button>
       <button class="chip" data-pr-tab="report">Completion Report</button>
       <button class="chip" data-pr-tab="notif">Notifications<span id="prNotifTabBadge"></span></button>
     </div>
@@ -1138,6 +1138,9 @@ function hasStaffPermission(key){
 // Report returns to Fill Progress before the Progress Report itself closes.
 let modalStack = [];                  // ids of currently open modals, in the order opened (LIFO)
 let prMobileHistory = [];             // PR-internal steps; only meaningful while "prModal" is the top of modalStack
+let prFillMode = "update";            // Report Entry: "update" (Job Update, step by step) or "overview" (Job Overview matrix)
+let prReturnToOverview = false;       // Job Update was opened by tapping an item in Job Overview: show "Back to Overview"
+let prOvReturnState = null;
 let prReturnToReport = false;         // Fill Progress was opened by tapping a Tracker row: show "Back to Tracker"
 let prReportReturnState = null;       // scroll positions of the Completion Report when it was left
 let historyHandledInternally = false; // true while WE are driving a history.go()/back() ourselves, so the popstate handler below doesn't also process it
@@ -1145,7 +1148,7 @@ let historyHandledInternally = false; // true while WE are driving a history.go(
 function showModal(id){
   $(id).classList.add("show");
   modalStack.push(id);
-  if(id === "prModal"){ prMobileHistory = [{tab:"fill",path:[],jobId:null}]; prReturnToReport = false; prReportReturnState = null; }
+  if(id === "prModal"){ prMobileHistory = [{tab:"fill",path:[],jobId:null}]; prFillMode = "update"; prReturnToOverview = false; prReturnToReport = false; prReportReturnState = null; }
   history.pushState({sajModalDepth: modalStack.length}, "", location.href);
 }
 function pushPrMobileStep(step){
@@ -1158,6 +1161,7 @@ function applyPrMobileStep(step){
   prSetActiveTab(step.tab || "fill");
   prSelectedPath = Array.isArray(step.path) ? step.path.slice() : [];
   prExpandedJobId = step.jobId || null;
+  if(step.tab === "fill"){ prFillMode = step.ov ? "overview" : "update"; prReturnToOverview = !!step.fromOv; }
   if(step.tab === "fill") renderPrFillView();
   if(step.tab === "report") prRestoreReportReturn();
 }
@@ -6613,6 +6617,8 @@ let prActiveTab = "fill";
 let prCustomizeBreadcrumb = [];  // node ids drilled into, inside the Customize tree editor
 let prJobsEditorPath = null;     // when set (array of node ids), Customize is showing that node's job list instead of its children
 let prExpandedJobId = null;      // which job card is expanded in the Fill Progress tab
+let prReportRemarkFilter = "all"; // all | important | with | none
+let prReportNoteFilter = "all";   // all | with | none
 let prReportSearchTerm = "";     // Completion Report — free-text search across job name, unit, staff and notes; narrows "By item" + the PDF
 let prJobDrafts = {};            // jobId -> {staff, note} — unsaved text typed into a job's form
 let prJobPendingPhoto = {};      // jobId -> compressed photo dataURL, captured but not yet saved with a progress entry
@@ -6765,6 +6771,7 @@ function prScheduleRender(){
     prRenderTimer = null;
     if(prActiveTab === "report") renderPrReportView();
     else if(prActiveTab === "notif") renderPrNotifView();
+    else if(prFillMode === "overview") prRenderOverview();
     else renderPrJobsChecklist();
     if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
     if(prQuickJobId) prRenderQuickJob();
@@ -6831,6 +6838,8 @@ function openProgressReport(projectId, projectName){
   prReportItemPickerOpen = false;
   prReportItemSearch = "";
   prReportSearchTerm = "";
+  prReportRemarkFilter = "all";
+  prReportNoteFilter = "all";
   prReportShowLimit = 40;
   prNotifSelectMode = false;
   prNotifSelectedIds = new Set();
@@ -6920,7 +6929,7 @@ function prSetActiveTab(tab){
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
-  if(tab==="fill") renderPrJobsChecklist();
+  if(tab==="fill"){ if(prFillMode==="overview") renderPrFillView(); else renderPrJobsChecklist(); }
 }
 $("prTabs").querySelectorAll(".chip").forEach(chip=>{
   chip.addEventListener("click", ()=>{
@@ -6943,6 +6952,107 @@ function prGoBackToTracker(){
   prRestoreReportReturn();
 }
 
+// ---------- REPORT ENTRY: "Job Overview" (matrix with quick edit) ----------
+let prOvFilter = new Set(), prOvImportant = false, prOvSearch = "", prOvLimit = 40;
+function prFillSwitchHtml(){
+  return `<div class="chips" style="margin-bottom:10px;">${[["update","Job Update"],["overview","Job Overview"]].map(([k,t])=> `<button type="button" class="chip pr-fill-mode${prFillMode===k?' active':''}" data-mode="${k}">${t}</button>`).join("")}</div>`;
+}
+function prOvJobs(){
+  let jobs = prJobs.slice();
+  if(prOvFilter.size) jobs = jobs.filter(j=> prOvFilter.has(j.status));
+  if(prOvImportant) jobs = jobs.filter(j=>{ const r = prRemarks.get(j.unitPath); return !!(r && r.important && r.text); });
+  const term = prOvSearch.trim().toLowerCase();
+  if(term) jobs = jobs.filter(j=>{
+    if(prJobMatchesSearch(j, term)) return true;
+    const r = prRemarks.get(j.unitPath);
+    if(!r || !r.text) return false;
+    const rt = String(r.text).toLowerCase();
+    return term.split(/[,\s]+/).filter(Boolean).some(t=> rt.includes(t));
+  });
+  return jobs;
+}
+function prOvDrawTable(){
+  const holder = $("prOvTable"); if(!holder) return;
+  const keep = new Map([...holder.querySelectorAll(".pr-tracker-scroll")].map(el=> [el.dataset.table, [el.scrollLeft, el.scrollTop]]));
+  const jobs = prOvJobs();
+  const allItems = prFlattenTree();
+  const order = {}; allItems.forEach((u,i)=>{ order[u.unitPath] = i; });
+  const paths = new Set(jobs.map(j=> j.unitPath));
+  holder.innerHTML = jobs.length ? prTrackerHtml(jobs, paths, order, allItems, prOvLimit) + (paths.size > prOvLimit ? `<button type="button" class="btn btn-light" id="prOvMore" style="width:100%;margin-top:8px;">Show more</button>` : "")
+    : `<div class="hint" style="padding:14px 0;">No jobs match this filter.</div>`;
+  holder.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = keep.get(el.dataset.table); if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
+}
+function prRenderOverview(){
+  const box = $("prFillView"); if(!box || !prTreeDoc) return;
+  const searchEl = document.getElementById("prOvSearch");
+  if(searchEl && document.activeElement === searchEl && box.contains(searchEl)){ prOvDrawTable(); return; }
+  const modalEl = box.closest(".modal"), top = modalEl ? modalEl.scrollTop : 0;
+  const keep = new Map([...box.querySelectorAll(".pr-tracker-scroll")].map(el=> [el.dataset.table, [el.scrollLeft, el.scrollTop]]));
+  const chips = PR_FILTERS.map(f=>{
+    const act = f.key==="all" ? prOvFilter.size===0 : prOvFilter.has(f.key);
+    return `<button type="button" class="chip pr-ov-status${act?' active':''}" data-filter="${f.key}">${f.label}</button>`;
+  }).join("") + `<button type="button" class="chip pr-ov-imp${prOvImportant?' active':''}" style="color:#b91c1c;">&#9888; Important</button>`;
+  const any = prOvFilter.size > 0 || prOvImportant || !!prOvSearch.trim();
+  box.innerHTML = prFillSwitchHtml() + `
+    <div class="chips" style="margin-bottom:8px;">${chips}</div>
+    <div class="field" style="display:flex;gap:6px;"><input type="text" id="prOvSearch" placeholder="Search item, job, staff, note or remark..." value="${escapeHtml(prOvSearch)}" style="flex:1;padding:8px;border:1px solid var(--border);border-radius:8px;" />${any ? `<button type="button" class="btn btn-ghost" id="prOvClear" style="flex:none;padding:4px 10px;font-size:12px;">Clear</button>` : ""}</div>
+    <div id="prOvTable"></div>
+    <div class="meta" style="margin:8px 0;">Tap a symbol to update that job &middot; tap Remarks to add or edit a remark &middot; tap the item name to open it in Job Update.</div>`;
+  prOvDrawTable();
+  box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = keep.get(el.dataset.table); if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
+  if(modalEl) modalEl.scrollTop = top;
+}
+function prGoBackToOverview(){
+  const top = prMobileHistory[prMobileHistory.length - 1];
+  if(top && top.fromOv && prMobileHistory.length > 1){ history.back(); }
+  else { prFillMode = "overview"; prReturnToOverview = false; prSelectedPath = []; renderPrFillView(); }
+  setTimeout(()=>{
+    const st = prOvReturnState; if(!st || prFillMode !== "overview") return;
+    const box = $("prFillView"), modalEl = box && box.closest(".modal");
+    if(modalEl) modalEl.scrollTop = st.modalTop;
+    box.querySelectorAll(".pr-tracker-scroll").forEach(el=>{ const p = st.tables[el.dataset.table]; if(p){ el.scrollLeft = p[0]; el.scrollTop = p[1]; } });
+  }, 80);
+}
+$("prFillView").addEventListener("click", ev=>{
+  const t = ev.target;
+  const modeBtn = t.closest(".pr-fill-mode");
+  if(modeBtn){
+    const m = modeBtn.getAttribute("data-mode");
+    if(m === prFillMode) return;
+    prQuickClose(); prFillMode = m; prReturnToOverview = false; prSelectedPath = []; prExpandedJobId = null;
+    pushPrMobileStep({ tab:"fill", path:[], jobId:null, ov: m==="overview" });
+    renderPrFillView(); renderPrJobsChecklist();
+    return;
+  }
+  if(t.closest("#prBackToOverviewBtn")){ prGoBackToOverview(); return; }
+  if(prFillMode !== "overview") return;
+  const st = t.closest(".pr-ov-status");
+  if(st){
+    const k = st.getAttribute("data-filter");
+    if(k === "all") prOvFilter = new Set(); else { prOvFilter.has(k) ? prOvFilter.delete(k) : prOvFilter.add(k); }
+    prOvLimit = 40; prRenderOverview(); return;
+  }
+  if(t.closest(".pr-ov-imp")){ prOvImportant = !prOvImportant; prOvLimit = 40; prRenderOverview(); return; }
+  if(t.closest("#prOvClear")){ prOvFilter = new Set(); prOvImportant = false; prOvSearch = ""; prOvLimit = 40; prRenderOverview(); return; }
+  if(t.closest("#prOvMore")){ prOvLimit += 100; prOvDrawTable(); return; }
+  const qj = t.closest("[data-qjob]"), qr = t.closest("[data-qremark]");
+  if(qj){ prOpenQuickJob(qj.getAttribute("data-qjob")); return; }
+  if(qr){ prOpenQuickRemark(qr.getAttribute("data-qremark")); return; }
+  const card = t.closest(".pr-report-item-card");
+  if(card && card.getAttribute("data-report-item-path")){
+    const path = card.getAttribute("data-report-item-path");
+    const modalEl = $("prFillView").closest(".modal");
+    prOvReturnState = { modalTop: modalEl ? modalEl.scrollTop : 0, tables: {} };
+    $("prFillView").querySelectorAll(".pr-tracker-scroll").forEach(el=>{ prOvReturnState.tables[el.dataset.table] = [el.scrollLeft, el.scrollTop]; });
+    prFillMode = "update"; prReturnToOverview = true; prSelectedPath = path.split(">"); prExpandedJobId = null;
+    pushPrMobileStep({ tab:"fill", path: prSelectedPath.slice(), jobId:null, fromOv:true });
+    renderPrFillView(); renderPrJobsChecklist();
+  }
+});
+$("prFillView").addEventListener("input", ev=>{
+  if(ev.target && ev.target.id === "prOvSearch"){ prOvSearch = ev.target.value; prOvLimit = 40; prOvDrawTable(); }
+});
+
 // ---------- FILL PROGRESS TAB (tap-through location browser) ----------
 function renderPrFillViewInner(){
   if(!prTreeDoc) return;
@@ -6952,10 +7062,13 @@ function renderPrFillViewInner(){
     box.innerHTML = `<div class="hint" style="padding:16px 0;">No locations set up yet.${isAdmin ? " Tap Customize above to add them." : " Ask your admin to set this up."}</div>`;
     return;
   }
+  if(prFillMode === "overview"){ prRenderOverview(); return; }
   const children = prGetChildren(prSelectedPath);
   const labels = prPathLabels(prSelectedPath);
 
-  let html = (prReturnToReport && !prSelectedPath.length) ? `<button type="button" class="btn btn-navy" id="prBackToTrackerBtn" style="width:100%;margin-bottom:10px;">&larr; Back to Tracker</button>` : "";
+  let html = (prReturnToReport || prReturnToOverview) ? "" : prFillSwitchHtml();
+  html += (prReturnToOverview && !prReturnToReport) ? `<button type="button" class="btn btn-navy" id="prBackToOverviewBtn" style="width:100%;margin-bottom:10px;">&larr; Back to Overview</button>` : "";
+  html += (prReturnToReport && !prSelectedPath.length) ? `<button type="button" class="btn btn-navy" id="prBackToTrackerBtn" style="width:100%;margin-bottom:10px;">&larr; Back to Tracker</button>` : "";
   html += `<div class="hint" style="margin-bottom:10px;">
     <span class="pr-crumb" data-idx="-1" style="cursor:pointer;text-decoration:underline;">Top</span>
     ${labels.map((l,i)=> ` &rarr; <span class="pr-crumb" data-idx="${i}" style="cursor:pointer;text-decoration:underline;">${escapeHtml(l)}</span>`).join("")}
@@ -7987,12 +8100,17 @@ function prJobDateInScope(j){
 // order — shared by the on-screen list and the PDF export so the PDF always
 // matches whatever's currently filtered in.
 function prFilteredJobs(){
-  let jobs = prJobsInItemScope(prJobs);
+  let jobs = prScopedJobsForReport();
   if(prReportFilter.size > 0) jobs = jobs.filter(j=> prReportFilter.has(j.status));
   if(prReportRatingFilter > 0) jobs = jobs.filter(j=> Number(j.rating||0) === prReportRatingFilter);
-  jobs = jobs.filter(prJobDateInScope);
   const term = prReportSearchTerm.trim().toLowerCase();
-  if(term) jobs = jobs.filter(j=> prJobMatchesSearch(j, term));
+  if(term) jobs = jobs.filter(j=>{
+    if(prJobMatchesSearch(j, term)) return true;
+    const r = prRemarks.get(j.unitPath);
+    if(!r || !r.text) return false;
+    const rt = String(r.text).toLowerCase();
+    return term.split(/[,\s]+/).filter(Boolean).some(t=> rt.includes(t));
+  });
   return jobs;
 }
 
@@ -8158,14 +8276,17 @@ function renderPrReportViewInner(){
   // then narrow the "By item" list (and the PDF) further within that scope,
   // without affecting the overall percentages.
   const allItems = prFlattenTree();
-  const scopedJobs = prJobsInItemScope(prJobs).filter(prJobDateInScope);
+  const scopedJobs = prScopedJobsForReport();
   const pickedLabels = allItems.filter(u=> prReportItemFilters.has(u.unitPath)).map(u=> u.leafLabel);
   const itemFilterLabel = pickedLabels.length === 0 ? "" : pickedLabels.join(", ");
   const itemButtonLabel = prReportItemFilters.size === 0 ? "All items"
     : prReportItemFilters.size === 1 ? pickedLabels[0]
     : `${prReportItemFilters.size} items selected`;
   const dateFilterActive = !!(prReportDateFrom || prReportDateTo);
-  const anyFilterActive = prReportFilter.size > 0 || prReportItemFilters.size > 0 || dateFilterActive || !!prReportSearchTerm.trim() || prReportRatingFilter > 0;
+  const anyFilterActive = prReportFilter.size > 0 || prReportItemFilters.size > 0 || dateFilterActive || !!prReportSearchTerm.trim() || prReportRatingFilter > 0 || prReportRemarkFilter !== "all" || prReportNoteFilter !== "all";
+  const rnShown = new Set(scopedJobs.map(j=> j.unitPath)).size;
+  const rnTotal = new Set(prJobsInItemScope(prJobs).filter(prJobDateInScope).map(j=> j.unitPath)).size;
+  const rnHtml = prRemarkNoteFilterHtml(rnShown, rnTotal);
 
   const itemSearchTerm = prReportItemSearch.trim().toLowerCase();
   // Matches on the item's own location label (Building / Floor / Unit) OR on
@@ -8204,7 +8325,7 @@ function renderPrReportViewInner(){
     </div>`;
 
   if(!scopedJobs.length){
-    box.innerHTML = itemPickerHtml + `<div class="hint" style="padding:16px 0;">No jobs match this filter.</div>`;
+    box.innerHTML = itemPickerHtml + rnHtml + `<div class="hint" style="padding:16px 0;">No jobs match this filter.</div>`;
     prReportBindFilterControls(box);
     restorePrReportScroll();
     return;
@@ -8259,7 +8380,7 @@ function renderPrReportViewInner(){
   // and draw only the first batch of cards - the rest load with "Show more".
   const scopedByPath = new Map();
   scopedJobs.forEach(j=>{ const k = j.unitPath; if(!scopedByPath.has(k)) scopedByPath.set(k, []); scopedByPath.get(k).push(j); });
-  const sig = [[...prReportFilter].join(","), [...prReportItemFilters].join(","), prReportDateFrom, prReportDateTo, prReportRatingFilter, prReportSearchTerm].join("|");
+  const sig = [[...prReportFilter].join(","), [...prReportItemFilters].join(","), prReportDateFrom, prReportDateTo, prReportRatingFilter, prReportRemarkFilter, prReportNoteFilter, prReportSearchTerm].join("|");
   if(sig !== prReportLastSig){ prReportLastSig = sig; prReportShowLimit = 40; }
   let completedLocs = 0;
   locPaths.forEach(path=>{ const a = scopedByPath.get(path) || []; if(a.length && a.every(j=> j.status==="done")) completedLocs++; });
@@ -8301,8 +8422,9 @@ function renderPrReportViewInner(){
       </div>
     </div>
     ${hasStaffPermission("project.export") ? `<button class="btn btn-navy" id="prDownloadPdfBtn" style="width:100%;margin:10px 0;">Download PDF Report${anyFilterActive ? ` (filtered)` : ""}</button>${(isAdmin || isAuthorizedStaffVerified) ? prPdfSectionsHtml() : ""}` : ""}
+    ${rnHtml}
     <div class="field">
-      <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
+      <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff, notes or remarks..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
     ${importantCount ? `<button type="button" id="prImportantBanner" style="width:100%;margin-top:12px;text-align:left;background:#fde8e8;color:#991b1b;border:1px solid #e08a8a;border-left:4px solid #b91c1c;border-radius:8px;padding:9px 12px;font-weight:700;font-size:13px;cursor:pointer;">&#9888; ${importantCount} important remark${importantCount>1?"s":""} &mdash; tap to view</button>` : ""}
     <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
@@ -8402,6 +8524,17 @@ function prReportBindFilterControls(box){
       }
       renderPrReportView();
     });
+  });
+  box.querySelectorAll(".pr-rn-filter").forEach(btn=>btn.addEventListener("click", ()=>{
+    const v = btn.getAttribute("data-val");
+    if(btn.getAttribute("data-rn")==="remark") prReportRemarkFilter = v; else prReportNoteFilter = v;
+    renderPrReportView();
+  }));
+  const clearAllBtn = document.getElementById("prClearAllFiltersBtn");
+  if(clearAllBtn) clearAllBtn.addEventListener("click", ()=>{
+    prReportFilter = new Set(); prReportRatingFilter = 0; prReportSearchTerm = "";
+    prReportDateFrom = ""; prReportDateTo = ""; prReportRemarkFilter = "all"; prReportNoteFilter = "all";
+    renderPrReportView();
   });
   const clearDates = document.getElementById("prReportClearDatesBtn");
   if(clearDates) clearDates.addEventListener("click", ()=>{ prReportDateFrom = ""; prReportDateTo = ""; renderPrReportView(); });
@@ -9046,7 +9179,7 @@ async function prDownloadPdf(sections){
   const dateFilterLabel = (prReportDateFrom || prReportDateTo)
     ? `${prReportDateFrom || "the start"} to ${prReportDateTo || "now"}`
     : "";
-  const scopedJobs = prJobsInItemScope(prJobs).filter(prJobDateInScope);
+  const scopedJobs = prScopedJobsForReport();
   const filteredJobs = prFilteredJobs();
   const byLoc = {};
   filteredJobs.forEach(j=>{
@@ -9130,6 +9263,14 @@ async function prDownloadPdf(sections){
   }
   if(prReportRatingFilter > 0){
     pdf.text(`Star rating filter: ${ratingFilterLabel}`, margin, y);
+    y += 18;
+  }
+  if(prReportRemarkFilter !== "all"){
+    pdf.text(`Remarks filter: ${({important:"Important only",with:"With remark",none:"No remark"})[prReportRemarkFilter]}`, margin, y);
+    y += 18;
+  }
+  if(prReportNoteFilter !== "all"){
+    pdf.text(`Notes filter: ${({with:"With note",none:"No note"})[prReportNoteFilter]}`, margin, y);
     y += 18;
   }
   y += 8;
@@ -9310,6 +9451,36 @@ async function prDownloadPdf(sections){
 // day-by-day history entry's staff name and note — so a search for a
 // person's name or a word from a note finds the job just as well as
 // searching the job name itself.
+function prApplyRemarkNoteFilter(jobs){
+  if(prReportRemarkFilter === "all" && prReportNoteFilter === "all") return jobs;
+  const byPath = new Map();
+  jobs.forEach(j=>{ if(!byPath.has(j.unitPath)) byPath.set(j.unitPath, []); byPath.get(j.unitPath).push(j); });
+  const keep = new Set();
+  byPath.forEach((arr, path)=>{
+    const r = prRemarks.get(path);
+    const hasRemark = !!(r && String(r.text || "").trim());
+    const hasNote = !!prLatestNote(arr);
+    if(prReportRemarkFilter === "important" && !(hasRemark && r.important)) return;
+    if(prReportRemarkFilter === "with" && !hasRemark) return;
+    if(prReportRemarkFilter === "none" && hasRemark) return;
+    if(prReportNoteFilter === "with" && !hasNote) return;
+    if(prReportNoteFilter === "none" && hasNote) return;
+    keep.add(path);
+  });
+  return jobs.filter(j=> keep.has(j.unitPath));
+}
+function prScopedJobsForReport(){
+  return prApplyRemarkNoteFilter(prJobsInItemScope(prJobs).filter(prJobDateInScope));
+}
+function prRemarkNoteFilterHtml(shown, total){
+  const row = (label, key, cur, opts)=> `<div style="display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;"><span class="meta" style="min-width:56px;font-weight:700;">${label}</span><div class="chips" style="margin:0;">${opts.map(([v,t])=> `<button type="button" class="chip pr-rn-filter${cur===v?' active':''}" data-rn="${key}" data-val="${v}">${t}</button>`).join("")}</div></div>`;
+  const active = prReportRemarkFilter!=="all" || prReportNoteFilter!=="all" || prReportFilter.size>0 || prReportRatingFilter>0 || !!prReportSearchTerm.trim() || !!(prReportDateFrom||prReportDateTo);
+  return `<div id="prRnFilters" style="margin:10px 0 4px;">
+    ${row("Remarks","remark",prReportRemarkFilter,[["all","All"],["important","⚠ Important only"],["with","With remark"],["none","No remark"]])}
+    ${row("Notes","note",prReportNoteFilter,[["all","All"],["with","With note"],["none","No note"]])}
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;"><span class="meta">Showing ${shown} of ${total} items</span>${active ? `<button type="button" class="btn btn-ghost" id="prClearAllFiltersBtn" style="padding:4px 10px;font-size:12px;">Clear filters</button>` : ""}</div>
+  </div>`;
+}
 function prJobMatchesSearch(j, term){
   if(!term) return true;
   // Split on commas AND/OR whitespace — either way of separating words works,
