@@ -1110,7 +1110,7 @@ const LEGACY_STAFF_PERMISSIONS = {
   "project.create": true,
   "project.assign": true,
   "project.review": true,
-  "project.export": true,
+  "project.export": false,   // downloads need the admin to tick it for that staff member
   "daily.export": true,
   "progress.assign": true,
   "progress.close": true
@@ -1162,6 +1162,7 @@ function applyPrMobileStep(step){
   if(step.tab === "report") prRestoreReportReturn();
 }
 function hideModal(id){
+  if(id === "prModal" && typeof prQuickClose === "function") prQuickClose();
   $(id).classList.remove("show");
   stopCamera();
   // Assumes LIFO: a modal is only ever closed by the user/code while it is
@@ -2196,7 +2197,7 @@ $("saveStaffProjectAccessBtn").addEventListener("click", async ()=>{
 // ---------- STAFF REPORT PERMISSIONS ADMIN PANEL (admin only) ----------
 let staffPermissionsEmailValue = "";
 const STAFF_PERMISSION_GROUPS = [
-  {title:"Project Reports",items:[["project.edit","Edit projects / tasks"],["project.delete","Delete projects / tasks"],["project.review","Approve / reject tasks"],["project.reopen","Reopen / call back approved tasks"],["project.create","Create / assign projects and tasks"],["project.export","Download Project Report PDFs"]]},
+  {title:"Project Reports",items:[["project.edit","Edit projects / tasks"],["project.delete","Delete projects / tasks"],["project.review","Approve / reject tasks"],["project.reopen","Reopen / call back approved tasks"],["project.create","Create / assign projects and tasks"],["project.export","Download Project Reports (PDF / Excel, incl. Completion Report)"]]},
   {title:"Daily Task Reports",items:[["daily.review","Approve / reject / rate reports"],["daily.edit","Edit reports"],["daily.delete","Delete reports"],["daily.export","Download Daily Task Report PDFs"]]},
   {title:"Service Action Reports",items:[["service.edit","Edit service action reports"],["service.delete","Delete service action reports"],["service.reopen","Reopen closed reports"]]},
   {title:"Snag Reports",items:[["snag.edit","Edit snag reports"],["snag.delete","Delete snag reports"],["snag.reopen","Reopen closed snags"]]},
@@ -3789,7 +3790,7 @@ function openNewSnagFlow(prefillName){
 
 async function downloadProjectPdf(projectId, taskIdsFilter){
   if(!(await jsPdfReady())) return;
-  if(!isAdmin && !isAuthorizedStaffVerified) return;
+  if(!hasStaffPermission("project.export")) return;
   const p=allProjects.find(x=>x.id===projectId);
   if(!p) return;
   let tasks=allProjectTasks.filter(t=>t.projectId===projectId);
@@ -3969,7 +3970,7 @@ function prJobStatusLabel(j){
 async function downloadFullProjectReport(projectId, btn){
   if(!(await jsPdfReady())) return;
   const p = allProjects.find(x=>x.id===projectId);
-  if(!p) return;
+  if(!p || !hasStaffPermission("project.export")) return;
   if(btn) btn.disabled = true;
   try{
     const { jsPDF } = window.jspdf;
@@ -4042,7 +4043,7 @@ async function downloadFullProjectReport(projectId, btn){
 }
 async function downloadFullProjectExcel(projectId, btn){
   const p = allProjects.find(x=>x.id===projectId);
-  if(!p) return;
+  if(!p || !hasStaffPermission("project.export")) return;
   if(btn) btn.disabled = true;
   try{
     const tasks = allProjectTasks.filter(t=>t.projectId===projectId);
@@ -6766,6 +6767,7 @@ function prScheduleRender(){
     else if(prActiveTab === "notif") renderPrNotifView();
     else renderPrJobsChecklist();
     if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
+    if(prQuickJobId) prRenderQuickJob();
   }, 200);
 }
 function prBulkStart(){ prBulkBusy++; }
@@ -6909,6 +6911,7 @@ function prRestoreReportReturn(){
   apply(); setTimeout(apply, 60);
 }
 function prSetActiveTab(tab){
+  prQuickClose();
   if(tab !== "fill") prReturnToReport = false;
   prActiveTab = tab;
   $("prTabs").querySelectorAll(".chip").forEach(c=> c.classList.toggle("active", c.getAttribute("data-pr-tab")===tab));
@@ -7200,8 +7203,71 @@ function renderPrNotifView(){
   });
 }
 
+// ---------- Quick edit from the Tracker (bottom panel) ----------
+let prQuickJobId = null, prQuickPrevExpanded = null, prQuickSig = "";
+function prJobsBox(){ return prQuickJobId ? $("prQuickJobBox") : $("prJobsChecklist"); }
+function prJobSig(j){ const t = j.updatedAt && j.updatedAt.toMillis ? j.updatedAt.toMillis() : 0; return [j.status, t, (j.logs||[]).length].join("|"); }
+function prQuickClose(){
+  const el = $("prQuickSheet"); if(el) el.remove();
+  if(prQuickJobId) prExpandedJobId = prQuickPrevExpanded;
+  prQuickJobId = null;
+}
+function prQuickShell(title, bodyHtml){
+  prQuickClose();
+  const el = document.createElement("div");
+  el.id = "prQuickSheet";
+  el.style.cssText = "position:fixed;inset:0;z-index:99999;background:rgba(15,25,40,.5);";
+  el.innerHTML = `<div style="position:absolute;left:0;right:0;bottom:0;max-height:90vh;overflow:auto;background:#fff;border-radius:16px 16px 0 0;padding:14px 14px 22px;box-shadow:0 -6px 24px rgba(0,0,0,.25);">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;">
+      <div style="font-weight:700;font-size:15px;">${escapeHtml(title)}</div>
+      <button type="button" class="btn btn-light" id="prQuickCloseBtn" style="flex:none;padding:4px 12px;">&#10005; Close</button>
+    </div>${bodyHtml}</div>`;
+  el.addEventListener("click", e=>{ if(e.target === el) prQuickClose(); });
+  document.body.appendChild(el);
+  $("prQuickCloseBtn").addEventListener("click", prQuickClose);
+  return el;
+}
+function prOpenQuickJob(jobId){
+  const j = prJobs.find(x=> x.id === jobId); if(!j) return;
+  prQuickShell(`${j.unitLabel || ""} \u2192 ${j.jobLabel || ""}`, `<div id="prQuickJobBox"></div>`);
+  prQuickPrevExpanded = prExpandedJobId; prQuickJobId = jobId; prExpandedJobId = jobId; prQuickSig = prJobSig(j);
+  prRenderQuickJob();
+}
+function prRenderQuickJob(){
+  const box = $("prQuickJobBox"); if(!box) return;
+  const j = prJobs.find(x=> x.id === prQuickJobId);
+  if(!j || prJobSig(j) !== prQuickSig){ prQuickClose(); return; }   // saved (or removed): back to the Tracker
+  const a = document.activeElement;
+  if(box.contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName)) return;   // never wipe what is being typed
+  box.innerHTML = prRenderJobCard(j).replace(/data-job-toggle=/g, "data-fixed=");
+  prWireJobCards(box);
+}
+function prOpenQuickRemark(path){
+  const item = prFlattenTree().find(u=> u.unitPath === path);
+  const cur = prRemarks.get(path) || {};
+  prQuickShell(`Remark \u2014 ${item ? item.label : ""}`, `
+    <textarea id="prQRText" rows="3" maxlength="300" placeholder="Add a remark (e.g. room locked, waiting for material)..." style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;font-size:14px;">${escapeHtml(cur.text || "")}</textarea>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;font-weight:700;color:#b91c1c;cursor:pointer;"><input type="checkbox" id="prQRImp" ${cur.important ? "checked" : ""} style="width:18px;height:18px;" /> &#9888; Mark as important</label>
+    <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
+      <button type="button" class="btn btn-navy" id="prQRSave" style="flex:1;">Save remark</button>
+      <button type="button" class="btn btn-red" id="prQRDelete" style="flex:1;" ${cur.text ? "" : "disabled"}>Delete remark</button>
+    </div>`);
+  const tx = $("prQRText"), del = $("prQRDelete");
+  tx.addEventListener("input", ()=>{ del.disabled = !tx.value.trim(); });
+  $("prQRSave").addEventListener("click", async ()=>{
+    try{ await prSaveRemark(path, tx.value, $("prQRImp").checked); prQuickClose(); }
+    catch(err){ console.error(err); alert("Could not save the remark. Check your connection and try again."); }
+  });
+  del.addEventListener("click", async ()=>{
+    if(!confirm("Delete this remark?")) return;
+    try{ await prSaveRemark(path, "", false); prQuickClose(); }
+    catch(err){ console.error(err); alert("Could not delete the remark. Check your connection and try again."); }
+  });
+}
+
 function renderPrJobsChecklist(){
-  const box = $("prJobsChecklist");
+  if(prQuickJobId){ prRenderQuickJob(); return; }
+  const box = prJobsBox();
   if(!box) return;
   // Don't wipe the box out from under someone who's mid-typing in a job form.
   if(box.contains(document.activeElement) &&
@@ -7273,7 +7339,7 @@ function prExtrasMeta(j){
 function prExtrasText(j){ return prExtrasPairs(j).map(x=> `${x.label}: ${x.value}`).join(" | "); }
 function prCollectExtras(job, jobId){
   const map = {}, arr = [];
-  const box = $("prJobsChecklist");
+  const box = prJobsBox();
   ((job && job.customFields) || []).forEach(f=>{
     const el = box ? box.querySelector(`.pr-job-extra[data-id="${jobId}"][data-field="${f.id}"]`) : null;
     const v = (el ? el.value : (((prJobDrafts[jobId]||{}).extras||{})[f.id] || "")).trim();
@@ -7479,7 +7545,7 @@ function prWireJobCards(box){
 }
 
 function prReadDraft(jobId){
-  const box = $("prJobsChecklist");
+  const box = prJobsBox();
   const staffInput = box ? box.querySelector(`.pr-job-staff[data-id="${jobId}"]`) : null;
   const noteInput = box ? box.querySelector(`.pr-job-note[data-id="${jobId}"]`) : null;
   return {
@@ -7501,7 +7567,7 @@ function prReadDraft(jobId){
 // assignment keys, same as here).
 async function prAssignJob(jobId){
   if(!isAdmin && !isAuthorizedStaffVerified) return;
-  const box = $("prJobsChecklist");
+  const box = prJobsBox();
   const input = box ? box.querySelector(`.pr-job-assign[data-id="${jobId}"]`) : null;
   const name = (input ? input.value : "").trim();
   try{
@@ -8033,8 +8099,12 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit){
       return `<tr class="pr-report-item-card${imp ? " pr-remark-important" : ""}" data-report-item-path="${escapeHtml(u.path)}" style="cursor:pointer;background:${bg};${text ? "color:#1f2933;" : ""}">
         <td style="${cell}${stick}background:${bg};font-weight:700;${text ? "color:#1f2933;" : "color:#1f2933;"}">${escapeHtml(u.label)}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:80px;color:#4a5a6a;">${escapeHtml(tech(u.jobs))}</td>
-        ${cols.map(([k])=> `<td style="${cell}">${prTrackerSymbol(state(u.jobs.filter(j=> jn(j).toLowerCase() === k)))}</td>`).join("")}
-        <td style="${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${imp ? "&#9888; " : ""}${escapeHtml(text)}</td>
+        ${cols.map(([k])=>{
+          const list = u.jobs.filter(j=> jn(j).toLowerCase() === k);
+          const pick = list.find(j=> j.status !== "done") || list[0];
+          return `<td style="${cell}${pick ? "cursor:pointer;" : ""}" ${pick ? `data-qjob="${escapeHtml(pick.id)}"` : ""}>${prTrackerSymbol(state(list))}</td>`;
+        }).join("")}
+        <td data-qremark="${escapeHtml(u.path)}" style="cursor:pointer;${cell}text-align:left;font-size:11px;min-width:140px;${ink}">${imp ? "&#9888; " : ""}${text ? escapeHtml(text) : `<span style="color:#b8c0c8;">+ add</span>`}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:170px;color:#1f2933;">${escapeHtml(prLatestNote(u.jobs))}</td>
       </tr>`;
     }).join("");
@@ -8230,7 +8300,7 @@ function renderPrReportViewInner(){
         </div>
       </div>
     </div>
-    ${(isAdmin || isAuthorizedStaffVerified) ? `<button class="btn btn-navy" id="prDownloadPdfBtn" style="width:100%;margin:10px 0;">Download PDF Report${anyFilterActive ? ` (filtered)` : ""}</button>${(isAdmin || isAuthorizedStaffVerified) ? prPdfSectionsHtml() : ""}` : ""}
+    ${hasStaffPermission("project.export") ? `<button class="btn btn-navy" id="prDownloadPdfBtn" style="width:100%;margin:10px 0;">Download PDF Report${anyFilterActive ? ` (filtered)` : ""}</button>${(isAdmin || isAuthorizedStaffVerified) ? prPdfSectionsHtml() : ""}` : ""}
     <div class="field">
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff or notes..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
@@ -8269,7 +8339,10 @@ function renderPrReportViewInner(){
   // — the first matching job instead of landing on the unit with the whole
   // checklist collapsed.
   box.querySelectorAll(".pr-report-item-card").forEach(card=>{
-    card.addEventListener("click", ()=>{
+    card.addEventListener("click", (ev)=>{
+      const qj = ev.target.closest("[data-qjob]"), qr = ev.target.closest("[data-qremark]");
+      if(qj){ prOpenQuickJob(qj.getAttribute("data-qjob")); return; }
+      if(qr){ prOpenQuickRemark(qr.getAttribute("data-qremark")); return; }
       const path = card.getAttribute("data-report-item-path");
       const mEl = box.closest(".modal");
       prReportReturnState = { modalTop: mEl ? mEl.scrollTop : 0, tables: {} };
@@ -8964,7 +9037,7 @@ async function prDownloadPdf(sections){
   if(!(await jsPdfReady())) return;
   const S = sections || { summary: true, stage: true, staff: true, tracker: true, register: true };
   const withRegister = !!S.register;
-  if(!isAdmin && !isAuthorizedStaffVerified) return;
+  if(!hasStaffPermission("project.export")) return;
   const statusFilterLabel = prReportFilter.size===0 ? "All" : PR_FILTERS.filter(f=> prReportFilter.has(f.key)).map(f=> f.label).join(", ");
   const ratingFilterLabel = prReportRatingFilter > 0 ? `${prReportRatingFilter}/5 stars` : "All ratings";
   const allItems = prFlattenTree();
@@ -10156,7 +10229,7 @@ function prInjectProjectCardButtons(){
     fullXlsBtn.textContent = "Full Report (Excel)";
     fullXlsBtn.addEventListener("click", (e)=>{ e.stopPropagation(); downloadFullProjectExcel(pid, fullXlsBtn); });
 
-    const extraButtons = [btn, fullPdfBtn, fullXlsBtn];
+    const extraButtons = hasStaffPermission("project.export") ? [btn, fullPdfBtn, fullXlsBtn] : [btn];
 
     if(isAdmin){
       const proj = allProjects.find(p=> p.id===pid);
