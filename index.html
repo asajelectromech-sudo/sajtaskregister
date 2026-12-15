@@ -6588,16 +6588,19 @@ let prCurrentProjectName = "";
 let prTreeDoc = null;            // { nodes:[ {id,label,children:[...]} , ... ] }
 let prTreeListenerUnsub = null;
 let prJobs = [];                 // progressJobs docs for the open project whose item still exists in the tree
-// Completion Report PDF: which sections to include (remembered on this device; all ticked by default)
+// Completion Report PDF: which sections to include (remembered on this device; only the summary and the tracker are ticked by default)
 const PR_PDF_SECTIONS = [
   ["summary", "Management summary", "status totals, milestones, progress by item, remarks"],
   ["stage", "Stage analysis", "camp cards and done / total by job type"],
   ["staff", "Staff performance", "work per person, per day"],
   ["tracker", "Detailed tracker", "items across jobs with circles, technician, remarks"],
-  ["register", "Detailed job register", "full history + photos (longer to make, bigger file)"]
+  ["register", "Detailed job register", "full history + photos (longer to make, bigger file)"],
+  ["rooms", "Rooms in the milestone table", "adds a line for every room under each riser"],
+  ["areas", "Progress by area (item / sub-item)", "extra bars on the summary page"]
 ];
-let prPdfSections = { summary: true, stage: true, staff: true, tracker: true, register: true };
-try{ const s = JSON.parse(localStorage.getItem("prPdfSections") || "null"); if(s && typeof s === "object") prPdfSections = { ...prPdfSections, ...s }; }catch(e){}
+// Simple by default: summary page + detailed tracker. Everything else is ticked only when wanted.
+let prPdfSections = { summary: true, stage: false, staff: false, tracker: true, register: false, rooms: false, areas: false };
+try{ const s = JSON.parse(localStorage.getItem("prPdfSections2") || "null"); if(s && typeof s === "object") prPdfSections = { ...prPdfSections, ...s }; }catch(e){}
 function prPdfSectionsHtml(){
   return `<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:0 0 12px;"><div class="section-label" style="margin:0 0 4px;">Include in the PDF</div>`
     + PR_PDF_SECTIONS.map(([k, title, desc])=> `<label style="display:flex;gap:10px;align-items:flex-start;padding:5px 0;cursor:pointer;font-size:13px;line-height:1.3;"><input type="checkbox" class="pr-pdf-sec" data-sec="${k}" ${prPdfSections[k] ? "checked" : ""} style="width:19px;height:19px;flex-shrink:0;margin-top:1px;" /><span><b>${title}</b><br><span class="hint" style="font-size:11.5px;">${desc}</span></span></label>`).join("")
@@ -8391,6 +8394,9 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick, sel)
   const head = "position:sticky;top:0;z-index:2;padding:7px 8px;background:#1B3A5C;color:#fff;font-size:11px;vertical-align:middle;";
   const stick = "position:sticky;left:0;z-index:1;text-align:left;min-width:76px;max-width:130px;";
   const legend = `<div class="meta" style="display:flex;flex-wrap:wrap;gap:10px;margin-bottom:8px;">${[[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Awaiting approval"],[-1,"No such job"]].map(([v,t])=> `<span>${prTrackerSymbol(v)} ${t}</span>`).join("")}</div>`;
+  const vitalSet = prVitalNames();
+  const jobStat = new Map();
+  jobs.forEach(j=>{ const k = jn(j).toLowerCase(); const o = jobStat.get(k) || { d: 0, t: 0 }; o.t++; if(j.status === "done") o.d++; jobStat.set(k, o); });
   const html = Array.from(tables.values()).map(T=>{
     const cols = Array.from(T.cols.entries()).sort((a,b)=> a[1].order - b[1].order || a[1].name.localeCompare(b[1].name));
     const parent = prRemarks.get(T.parentPath);
@@ -8420,7 +8426,7 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick, sel)
           <thead><tr>
             <th style="${head}${stick}z-index:3;">Item</th>
             <th style="${head}text-align:left;">Technician</th>
-            ${cols.map(([,c])=> `<th style="${head}min-width:58px;max-width:90px;">${escapeHtml(c.name)}</th>`).join("")}
+            ${cols.map(([k,c])=>{ const star = vitalSet.has(k), st = jobStat.get(k) || { d: 0, t: 0 }; return `<th style="${head}min-width:64px;max-width:96px;${star ? "background:#e6a700;color:#1f2933;" : ""}">${star ? "&#9733; " : ""}${escapeHtml(c.name)}<div style="font-weight:400;font-size:10px;margin-top:2px;">${st.d} / ${st.t} &middot; ${st.t ? Math.round(st.d / st.t * 100) : 0}%</div></th>`; }).join("")}
             <th style="${head}text-align:left;">Remarks</th>
             <th style="${head}text-align:left;">Notes</th>
           </tr></thead>
@@ -8649,7 +8655,7 @@ function renderPrReportViewInner(){
   const pdfBtn = document.getElementById("prDownloadPdfBtn");
   document.querySelectorAll(".pr-pdf-sec").forEach(cb=> cb.addEventListener("change", ()=>{
     prPdfSections[cb.getAttribute("data-sec")] = cb.checked;
-    try{ localStorage.setItem("prPdfSections", JSON.stringify(prPdfSections)); }catch(e){}
+    try{ localStorage.setItem("prPdfSections2", JSON.stringify(prPdfSections)); }catch(e){}
   }));
   if(pdfBtn) pdfBtn.addEventListener("click", ()=> prDownloadPdf({ ...prPdfSections }));
   // Tapping a "By item" card jumps straight to that item in Fill Progress —
@@ -8913,19 +8919,47 @@ function prPdfManagementPages(pdf, jobs, ctx){
   });
   y += 150;
 
-  // ---- milestones: their own progress, next to the overall figure ----
+  // ---- milestones: counts and percentage for the whole project, then each tower, riser (and room) ----
   const vitalJobs = sorted.filter(j=> ctx.vital && ctx.vital.has(prJobNameKey(j.jobLabel)));
   if(vitalJobs.length){
     const byVital = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel));
-    y = need(y, 16 + 19 * Math.min(byVital.size + 2, 6));
-    y = title("Milestone progress (completed / total jobs)", y);
-    y = barRow("Overall project (all jobs)", all.done, all.total, y, NAVY);
+    const maxDepth = ctx.rooms ? 3 : 2;
     byVital.forEach(list=>{
-      y = need(y, 22); const s = stat(list);
-      y = barRow(String(list[0].jobLabel || "").trim(), s.done, s.total, y, "#B45309");
+      const units = new Map();
+      list.forEach(j=>{ const k = j.unitPath; if(!units.has(k)) units.set(k, { label: String(j.unitLabel || j.unitPath), jobs: [] }); units.get(k).jobs.push(j); });
+      const rows = new Map(); let ovDone = 0, ovTotal = 0;
+      units.forEach((u, p)=>{
+        const done = u.jobs.every(j=> j.status === "done");
+        ovTotal++; if(done) ovDone++;
+        const sg = u.label.split(" / "), o = ord[p] ?? 1e9;
+        for(let d = 1; d <= Math.min(maxDepth, sg.length); d++){
+          const key = sg.slice(0, d).join(" / ");
+          let r = rows.get(key); if(!r){ r = { depth: d, label: sg[d - 1], done: 0, total: 0, ord: o }; rows.set(key, r); }
+          r.total++; if(done) r.done++; r.ord = Math.min(r.ord, o);
+        }
+      });
+      const lines = Array.from(rows.values()).sort((a, b)=> a.ord - b.ord || a.depth - b.depth);
+      const name = String(list[0].jobLabel || "").trim();
+      y = need(y, 16 + 17 * Math.min(lines.length + 2, 6));
+      y = title("* Milestone progress - " + name, y);
+      const drawRow = (label, indent, d, t, bg, bold)=>{
+        y = need(y, 16);
+        if(bg){ pdf.setFillColor(bg); pdf.rect(M, y - 10, W, 15, "F"); }
+        pdf.setFont(undefined, bold ? "bold" : "normal"); pdf.setFontSize(9); pdf.setTextColor(INK);
+        pdf.text(trunc(label, 260), M + 6 + indent, y);
+        pdf.text(`${d} / ${t}`, M + W - 70, y, { align: "right" });
+        pdf.text((t ? Math.round(d / t * 100) : 0) + "%", M + W - 8, y, { align: "right" });
+        y += 15;
+      };
+      pdf.setFillColor(NAVY); pdf.rect(M, y - 10, W, 15, "F");
+      pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor("#FFFFFF");
+      pdf.text("Location", M + 6, y); pdf.text("Units done / total", M + W - 70, y, { align: "right" }); pdf.text("%", M + W - 8, y, { align: "right" });
+      y += 15;
+      drawRow("Overall project", 0, ovDone, ovTotal, "#FFF3CD", true);
+      lines.forEach(r=> drawRow(r.label, (r.depth - 1) * 14, r.done, r.total, r.depth === 1 ? "#E8EEF5" : null, r.depth === 1));
+      pdf.setTextColor(INK);
+      y += 12;
     });
-    if(byVital.size > 1){ y = need(y, 22); const s = stat(vitalJobs); y = barRow("All milestones together", s.done, s.total, y); }
-    y += 16;
   }
 
   const tops = groupBy(sorted, topOf);
@@ -8938,7 +8972,7 @@ function prPdfManagementPages(pdf, jobs, ctx){
   if(tops.size > 16){ pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`+ ${tops.size - 16} more item(s) - see the detailed register`, M, y+4); pdf.setTextColor(INK); y += 14; }
   y += 16;
   const areas = groupBy(sorted, areaOf);
-  if(areas.size > tops.size){
+  if(ctx.areas && areas.size > tops.size){
     y = need(y, 60);
     y = title("Progress by area (item / sub-item)", y);
     let n = 0;
@@ -9263,6 +9297,10 @@ function prPdfTrackerPages(pdf, jobs, ctx){
     return Array.from(c.values()).sort((a, b)=> b.c - a.c).map(o=> o.n).join(", ");
   }
 
+  const vitalSet = ctx.vital || new Set();
+  const jobStat = new Map();
+  jobs.forEach(j=>{ const k = jn(j).toLowerCase(); const o = jobStat.get(k) || { d: 0, t: 0 }; o.t++; if(j.status === "done") o.d++; jobStat.set(k, o); });
+  const HEAT = { 2: "#BFE6CC", 1: "#FFE9A8", 3: "#CFE0F5", 0: "#EEF1F4" };
   const byUnit = new Map();
   jobs.forEach(j=>{ const k = j.unitPath || ""; if(!byUnit.has(k)) byUnit.set(k, []); byUnit.get(k).push(j); });
   const unitList = Array.from(byUnit.keys()).sort((a, b)=> (ord[a] ?? 1e9) - (ord[b] ?? 1e9));
@@ -9282,6 +9320,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
 
   function legend(y){
     const items = [[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Awaiting approval"],[-1,"No such job"]];
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(7.5); pdf.setFillColor("#E6A700"); pdf.rect(M + W - 234, y - 4.5, 16, 9, "F"); pdf.setTextColor(INK); pdf.text("* Milestone job  |  header: done / total jobs, %", M + W - 214, y + 2.5);
     let x = M;
     pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(INK);
     items.forEach(([s, t])=>{ sym(x + 5, y, s); pdf.text(t, x + 13, y + 2.5); x += 22 + pdf.getTextWidth(t) + 12; });
@@ -9320,10 +9359,11 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         }
         legend(yy + 4); yy += 18;
         // column header
-        pdf.setFillColor(NAVY); pdf.rect(x0, yy, W, 30, "F");
+        pdf.setFillColor(NAVY); pdf.rect(x0, yy, W, 40, "F");
+        chunk.forEach((k, i)=>{ if(vitalSet.has(k)){ pdf.setFillColor("#E6A700"); pdf.rect(xCols + i * cw, yy, cw, 40, "F"); } });
         pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(7);
-        pdf.text("SL", x0 + slW / 2, yy + 18, { align: "center" });
-        pdf.text("Item", xRoom + 5, yy + 18); pdf.text("Technician", xTech + 4, yy + 18);
+        pdf.text("SL", x0 + slW / 2, yy + 23, { align: "center" });
+        pdf.text("Item", xRoom + 5, yy + 23); pdf.text("Technician", xTech + 4, yy + 23);
         // one font size for the whole header row: as large as 6.3 pt, smaller only if the
         // longest single word would not fit its column (so words never split mid-word)
         let hfs = 6.3;
@@ -9334,13 +9374,18 @@ function prPdfTrackerPages(pdf, jobs, ctx){
           });
         });
         chunk.forEach((k, i)=>{
-          pdf.setFontSize(hfs);
-          const lines = pdf.splitTextToSize(T.cols.get(k), cw - 3).slice(0, 3);
-          pdf.text(lines, xCols + i * cw + cw / 2, yy + 15 - (lines.length - 1) * 3.2, { align: "center" });
+          const star = vitalSet.has(k);
+          pdf.setTextColor(star ? INK : "#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(hfs);
+          const lines = pdf.splitTextToSize((star ? "* " : "") + T.cols.get(k), cw - 3).slice(0, 3);
+          pdf.text(lines, xCols + i * cw + cw / 2, yy + 11 - (lines.length - 1) * 2.6, { align: "center" });
+          const st = jobStat.get(k) || { d: 0, t: 0 }, pc = (st.t ? Math.round(st.d / st.t * 100) : 0) + "%";
+          let lab = `${st.d}/${st.t}  ${pc}`;
+          pdf.setFontSize(5.8); if(pdf.getTextWidth(lab) > cw - 2) lab = pc;
+          pdf.text(lab, xCols + i * cw + cw / 2, yy + 35, { align: "center" });
         });
-        pdf.setFontSize(7); pdf.text("Remarks", xRem + 6, yy + 18); pdf.text("Notes", noteX + 6, yy + 18);
+        pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined,"bold"); pdf.setFontSize(7); pdf.text("Remarks", xRem + 6, yy + 23); pdf.text("Notes", noteX + 6, yy + 23);
         pdf.setTextColor(INK);
-        return yy + 30;
+        return yy + 40;
       }
       y = pageTop();
       T.units.forEach((u, idx)=>{
@@ -9363,7 +9408,11 @@ function prPdfTrackerPages(pdf, jobs, ctx){
         pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); pdf.setTextColor(GREY); pdf.text(String(idx + 1), x0 + slW / 2, cy + 2.3, { align: "center" });
         pdf.setFont(undefined,"bold"); pdf.setFontSize(7.3); pdf.setTextColor(INK); pdf.text(trunc(u.label, roomW - 8), xRoom + 5, cy + 2.5);
         pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); if(techLines.length) pdf.text(techLines, xTech + 4, cy + 2.3 - (techLines.length - 1) * 3.4);
-        chunk.forEach((k, i)=> sym(xCols + i * cw + cw / 2, cy, stateOf(u.jobs.filter(j=> jn(j).toLowerCase() === k))));
+        chunk.forEach((k, i)=>{
+          const st = stateOf(u.jobs.filter(j=> jn(j).toLowerCase() === k));
+          if(st !== -1 && !rmImp){ pdf.setFillColor(HEAT[st]); pdf.rect(xCols + i * cw + 0.5, y + 0.5, cw - 1, rowH - 1, "F"); }
+          sym(xCols + i * cw + cw / 2, cy, st);
+        });
         if(rmLines.length){ pdf.setFont(undefined,"bold"); pdf.setFontSize(6.8); pdf.setTextColor(rmImp ? "#B91C1C" : "#8A4A06"); pdf.text(rmLines, xRem + 6, cy + 2.3 - (rmLines.length - 1) * 3.4); pdf.setTextColor(INK); }
         if(noteLines.length){ pdf.setFont(undefined,"normal"); pdf.setFontSize(6.8); pdf.text(noteLines, noteX + 6, cy + 2.3 - (noteLines.length - 1) * 3.4); }
         y += rowH;
@@ -9388,7 +9437,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
 // management summary, stage analysis, staff performance, detailed tracker, detailed job register.
 async function prDownloadPdf(sections){
   if(!(await jsPdfReady())) return;
-  const S = sections || { summary: true, stage: true, staff: true, tracker: true, register: true };
+  const S = sections || { summary: true, stage: false, staff: false, tracker: true, register: false, rooms: false, areas: false };
   const withRegister = !!S.register;
   if(!hasStaffPermission("project.export")) return;
   const statusFilterLabel = prReportFilter.size===0 ? "All" : PR_FILTERS.filter(f=> prReportFilter.has(f.key)).map(f=> f.label).join(", ");
@@ -9442,7 +9491,7 @@ async function prDownloadPdf(sections){
     message: String(prMgmtMessage.text || "").trim(),
     scopeNote: [itemFilterLabel ? `Item(s): ${itemFilterLabel}` : "", dateFilterLabel ? `Date filter: ${dateFilterLabel}` : ""].filter(Boolean).join("   |   "),
     from: prReportDateFrom || "", to: prReportDateTo || "",
-    order: treeOrderIndex, labels: labelsByPath, remarks: remarkList, vital: prVitalNames(),
+    order: treeOrderIndex, labels: labelsByPath, remarks: remarkList, vital: prVitalNames(), rooms: !!S.rooms, areas: !!S.areas,
     footer: "Detailed tracker pages follow after the summary pages." + (withRegister ? " The full job history and photos follow after the tracker." : "")
   };
   if(!(S.summary || S.stage || S.staff || S.tracker || S.register)){ alert("Tick at least one section to include in the PDF."); return; }
@@ -9454,7 +9503,7 @@ async function prDownloadPdf(sections){
       if(!on) for(let p = rg[k][1]; p >= rg[k][0]; p--) pdf.deletePage(p);
     });
   }
-  if(S.tracker) prPdfTrackerPages(pdf, scopedJobs, { project: pdfCtx.project, generated: pdfCtx.generated, order: treeOrderIndex, labels: labelsByPath, remarks: remarkMap });
+  if(S.tracker) prPdfTrackerPages(pdf, scopedJobs, { project: pdfCtx.project, generated: pdfCtx.generated, order: treeOrderIndex, labels: labelsByPath, remarks: remarkMap, vital: pdfCtx.vital });
   if(!withRegister){
     prPdfFinish(pdf, anyMgmt);
     pdf.save(`SAJ_Progress_Report_${sanitizeForFilename(prCurrentProjectName)}_${fmtDateOnly()}.pdf`);
