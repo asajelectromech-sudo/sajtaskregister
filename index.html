@@ -6851,6 +6851,7 @@ function openProgressReport(projectId, projectName){
 }
 
 function prCleanupListeners(){
+  prSelMode = false; prSelPaths = new Set(); try{ prSelBarUpdate(); }catch(e){}
   if(prRemarksUnsub){ prRemarksUnsub(); prRemarksUnsub = null; }
   if(prMsgUnsub){ prMsgUnsub(); prMsgUnsub = null; }
   if(prTreeListenerUnsub){ prTreeListenerUnsub(); prTreeListenerUnsub = null; }
@@ -6980,6 +6981,7 @@ function prSetActiveTab(tab){
   $("prReportView").style.display = tab==="report" ? "block" : "none";
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
   prRenderMsgBox();
+  prSelBarUpdate();
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
   if(tab==="fill"){ if(prFillMode==="overview") renderPrFillView(); else renderPrJobsChecklist(); }
@@ -7367,6 +7369,123 @@ function renderPrNotifView(){
       renderPrFillView();
     });
   });
+}
+
+// ---------- Mass select in Job Status (admin only): approve jobs, add or clear remarks ----------
+const PR_SEL_MAX = 100;
+function prSelSubmittedJobs(){ return prJobs.filter(j=> prSelPaths.has(j.unitPath) && j.status === "submitted"); }
+function prSelRemarkedCount(){ let n = 0; prSelPaths.forEach(p=>{ const r = prRemarks.get(p); if(r && r.text) n++; }); return n; }
+function prSelBarUpdate(){
+  let bar = document.getElementById("prSelBar");
+  if(!(isAdmin && prSelMode && prActiveTab === "report")){ if(bar) bar.remove(); return; }
+  if(!bar){
+    bar = document.createElement("div"); bar.id = "prSelBar";
+    bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:99990;background:#fff;border-top:1px solid #d5dbe1;box-shadow:0 -4px 14px rgba(0,0,0,.18);padding:10px 12px;";
+    bar.addEventListener("click", ev=>{
+      const b = ev.target.closest("button"); if(!b || b.disabled) return;
+      if(b.id === "prSelApprove") prMassApproveSheet();
+      else if(b.id === "prSelRemark") prMassRemarkSheet();
+      else if(b.id === "prSelClear") prMassClearRemarks();
+    });
+    document.body.appendChild(bar);
+  }
+  const n = prSelPaths.size, sub = prSelSubmittedJobs().length, rem = prSelRemarkedCount();
+  const btn = (id, label, col, off)=> `<button type="button" id="${id}" class="btn" ${off ? "disabled" : ""} style="flex:1;background:${col};color:#fff;font-weight:700;padding:9px 4px;${off ? "opacity:.45;" : ""}">${label}</button>`;
+  bar.innerHTML = `<div style="font-weight:700;margin-bottom:8px;">${n} item${n===1?"":"s"} selected</div>
+    <div style="display:flex;gap:6px;">${btn("prSelApprove", `Approve${sub ? " (" + sub + ")" : ""}`, "#1F7A5A", !sub)}${btn("prSelRemark", "Add remark", "#1B3A5C", !n)}${btn("prSelClear", `Clear remarks${rem ? " (" + rem + ")" : ""}`, "#b91c1c", !rem)}</div>`;
+}
+function prMassSummary(title, ok, fail, extra){
+  alert(`${title}: ${ok} done, ${fail} failed.${extra ? "\n" + extra : ""}`);
+}
+async function prMassCommit(items, fill){
+  let ok = 0, fail = 0;
+  prBulkStart();
+  try{
+    for(let i = 0; i < items.length; i += 200){
+      const chunk = items.slice(i, i + 200), b = writeBatch(db);
+      chunk.forEach(it=> fill(b, it));
+      try{ await b.commit(); ok += chunk.length; }catch(err){ console.error(err); fail += chunk.length; }
+    }
+  } finally { prBulkEnd(); }
+  return { ok, fail };
+}
+function prMassApproveSheet(){
+  if(!isAdmin) return;
+  const jobs = prSelSubmittedJobs(); if(!jobs.length) return;
+  let rating = 0;
+  prQuickShell("Approve selected jobs", `
+    <div style="margin-bottom:8px;">Approve <b>${jobs.length}</b> job${jobs.length===1?"":"s"} waiting for approval on <b>${prSelPaths.size}</b> item${prSelPaths.size===1?"":"s"}?</div>
+    <div class="hint" style="margin-bottom:6px;">One 1&ndash;5 star rating is required and is applied to all of them.</div>
+    <div id="prMassStars" style="font-size:30px;letter-spacing:4px;"></div>
+    <div class="meta" id="prMassErr" style="color:#b91c1c;min-height:16px;"></div>
+    <div style="display:flex;gap:8px;margin-top:8px;"><button type="button" class="btn btn-green" id="prMassGo" style="flex:1;">Approve ${jobs.length}</button><button type="button" class="btn btn-light" id="prMassNo" style="flex:1;">Cancel</button></div>`);
+  const draw = ()=>{ $("prMassStars").innerHTML = [1,2,3,4,5].map(n=> `<span data-st="${n}" style="cursor:pointer;color:${n<=rating?'#f59e0b':'#d8dee5'};">&#9733;</span>`).join(""); $("prMassStars").querySelectorAll("[data-st]").forEach(el=> el.addEventListener("click", ()=>{ rating = Number(el.getAttribute("data-st")); draw(); })); };
+  draw();
+  $("prMassNo").addEventListener("click", prQuickClose);
+  $("prMassGo").addEventListener("click", async ()=>{
+    if(rating < 1){ $("prMassErr").textContent = "Please select a 1-5 star rating."; return; }
+    $("prMassGo").disabled = true;
+    const email = currentUser ? (currentUser.email || null) : null;
+    const res = await prMassCommit(jobs, (b, j)=>{
+      const staff = j.submittedStaff || j.currentStaff || "", note = j.submittedNote || j.currentNote || "";
+      const entry = { date: new Date().toISOString().slice(0,10), staffName: staff, note: `Approved \u2014 ${rating}/5 stars`, savedBy: email, savedAt: Timestamp.now(), approved: true };
+      b.update(doc(db, "progressJobs", j.id), { status:"done", completedStaff: staff, completedNote: note, completedAt: serverTimestamp(), completedBy: email, rating, ratedBy: email, ratedAt: serverTimestamp(), logs: arrayUnion(entry), updatedAt: serverTimestamp() });
+    });
+    prQuickClose(); prSelPaths = new Set(); renderPrReportView();
+    prMassSummary("Approve", res.ok, res.fail);
+  });
+}
+function prMassRemarkSheet(){
+  if(!isAdmin || !prSelPaths.size) return;
+  const paths = [...prSelPaths], withRem = prSelRemarkedCount();
+  prQuickShell(`Add remark to ${paths.length} item${paths.length===1?"":"s"}`, `
+    <textarea id="prMRText" rows="3" maxlength="300" placeholder="Type the remark..." style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;"></textarea>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;font-weight:700;color:#b91c1c;cursor:pointer;"><input type="checkbox" id="prMRImp" style="width:18px;height:18px;" /> &#9888; Mark as important</label>
+    <div style="margin-top:10px;font-weight:700;">If an item already has a remark:</div>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:4px;"><input type="radio" name="prMRMode" value="append" checked /> Add to the end <span class="meta">(keeps old text)</span></label>
+    <label style="display:flex;gap:8px;align-items:center;margin-top:4px;"><input type="radio" name="prMRMode" value="replace" /> Replace <span class="meta">(${withRem} selected item${withRem===1?" has":"s have"} a remark)</span></label>
+    <div style="display:flex;gap:8px;margin-top:12px;"><button type="button" class="btn btn-navy" id="prMRGo" style="flex:1;" disabled>Save to ${paths.length}</button><button type="button" class="btn btn-light" id="prMRNo" style="flex:1;">Cancel</button></div>`);
+  const tx = $("prMRText"), go = $("prMRGo");
+  tx.addEventListener("input", ()=>{ go.disabled = !tx.value.trim(); });
+  $("prMRNo").addEventListener("click", prQuickClose);
+  go.addEventListener("click", async ()=>{
+    const t = tx.value.trim().slice(0, 300); if(!t) return;
+    const mode = document.querySelector('input[name="prMRMode"]:checked').value, imp = $("prMRImp").checked;
+    if(mode === "replace" && withRem && !confirm(`Replace the existing remark on ${withRem} item${withRem===1?"":"s"}?`)) return;
+    go.disabled = true;
+    const email = currentUser ? (currentUser.email || null) : null;
+    let tooLong = 0; const todo = [];
+    paths.forEach(p=>{
+      const old = prRemarks.get(p) || {};
+      let text = t;
+      if(mode === "append" && old.text){ text = old.text + " | " + t; if(text.length > 300){ tooLong++; return; } }
+      const had = old.important === true;
+      const flag = (mode === "append" ? (imp || had) : imp) && !!text;
+      todo.push({ p, text, flag, had });
+    });
+    const res = await prMassCommit(todo, (b, it)=>{
+      const data = { projectId: prCurrentProjectId, unitPath: it.p, text: it.text, updatedBy: email, updatedAt: serverTimestamp() };
+      if(it.flag || it.had) data.important = it.flag;
+      b.set(doc(db, "progressRemarks", prRemarkDocId(it.p)), data);
+    });
+    prQuickClose(); renderPrReportView();
+    prMassSummary("Remark", res.ok, res.fail, tooLong ? `${tooLong} item${tooLong===1?"":"s"} skipped: adding the text would pass the 300-character limit.` : "");
+  });
+}
+async function prMassClearRemarks(){
+  if(!isAdmin) return;
+  const paths = [...prSelPaths].filter(p=>{ const r = prRemarks.get(p); return r && r.text; });
+  if(!paths.length) return;
+  if(!confirm(`Delete the remark on ${paths.length} item${paths.length===1?"":"s"}?`)) return;
+  const email = currentUser ? (currentUser.email || null) : null;
+  const res = await prMassCommit(paths, (b, p)=>{
+    const had = (prRemarks.get(p) || {}).important === true;
+    const data = { projectId: prCurrentProjectId, unitPath: p, text: "", updatedBy: email, updatedAt: serverTimestamp() };
+    if(had) data.important = false;
+    b.set(doc(db, "progressRemarks", prRemarkDocId(p)), data);
+  });
+  renderPrReportView();
+  prMassSummary("Clear remarks", res.ok, res.fail);
 }
 
 // ---------- Quick edit from the Tracker (bottom panel) ----------
@@ -8218,7 +8337,8 @@ function prLatestNote(jobs){
 }
 
 // jobs = what the cells show (item + date filters). shownPaths = items that pass the status / search / rating filters.
-function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick){
+let prSelMode = false, prSelPaths = new Set(), prSelShown = [];
+function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick, sel){
   const jn = j=> String(j.jobLabel || "").trim() || "(unnamed)";
   const state = list=>{
     if(!list.length) return -1;
@@ -8265,10 +8385,11 @@ function prTrackerHtml(jobs, shownPaths, treeOrder, allItems, limit, quick){
     const rows = T.units.map(u=>{
       const rm = prRemarks.get(u.path), text = rm && rm.text ? rm.text : "";
       const imp = !!(text && rm.important);
-      const bg = imp ? "#fde8e8" : text ? "#fff4e5" : "#fff";
+      const picked = !!(sel && sel.has(u.path));
+      const bg = picked ? "#dbeafe" : imp ? "#fde8e8" : text ? "#fff4e5" : "#fff";
       const ink = imp ? "color:#b91c1c;font-weight:700;" : text ? "color:#8a4a06;" : "";
       return `<tr class="pr-report-item-card${imp ? " pr-remark-important" : ""}" data-report-item-path="${escapeHtml(u.path)}" style="cursor:pointer;background:${bg};${text ? "color:#1f2933;" : ""}">
-        <td style="${cell}${stick}background:${bg};font-weight:700;${text ? "color:#1f2933;" : "color:#1f2933;"}">${escapeHtml(u.label)}</td>
+        <td style="${cell}${stick}background:${bg};font-weight:700;${text ? "color:#1f2933;" : "color:#1f2933;"}">${sel ? `<span class="pr-sel-box" style="display:inline-block;width:15px;height:15px;border:2px solid #1B3A5C;border-radius:4px;margin-right:5px;vertical-align:middle;background:${picked ? "#1B3A5C" : "#fff"};color:#fff;font-size:11px;line-height:13px;text-align:center;">${picked ? "&#10003;" : ""}</span>` : ""}${escapeHtml(u.label)}</td>
         <td style="${cell}text-align:left;font-size:11px;min-width:80px;color:#4a5a6a;">${escapeHtml(tech(u.jobs))}</td>
         ${cols.map(([k])=>{
           const list = u.jobs.filter(j=> jn(j).toLowerCase() === k);
@@ -8415,6 +8536,9 @@ function renderPrReportViewInner(){
   const treeOrderIndex = {};
   allItems.forEach((u,idx)=>{ treeOrderIndex[u.unitPath] = idx; });
   const locPaths = Object.keys(byLoc).sort((a,b)=> (treeOrderIndex[a] ?? Infinity) - (treeOrderIndex[b] ?? Infinity));
+  if(!isAdmin || prReportLayout !== "tracker") prSelMode = false;
+  prSelShown = locPaths.slice();
+  if(prSelMode){ const shownSet = new Set(locPaths); prSelPaths = new Set([...prSelPaths].filter(p=> shownSet.has(p))); } else prSelPaths = new Set();
 
   const PR_STATUS_COLORS = {
     done: { bg: "#e7f7ec", color: "#15803d", label: "Completed" },
@@ -8480,10 +8604,11 @@ function renderPrReportViewInner(){
       <input type="text" id="prReportSearchInput" placeholder="Search jobs, units, staff, notes or remarks..." value="${escapeHtml(prReportSearchTerm)}" style="width:100%;padding:8px;border:1px solid var(--border);border-radius:8px;" />
     </div>
     ${importantCount ? `<button type="button" id="prImportantBanner" style="width:100%;margin-top:12px;text-align:left;background:#fde8e8;color:#991b1b;border:1px solid #e08a8a;border-left:4px solid #b91c1c;border-radius:8px;padding:9px 12px;font-weight:700;font-size:13px;cursor:pointer;">&#9888; ${importantCount} important remark${importantCount>1?"s":""} &mdash; tap to view</button>` : ""}
-    <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}</div>
+    <div class="chips" style="margin-top:14px;">${[["tracker","Tracker"],["list","By item"]].map(([k,t])=> `<button type="button" class="chip pr-report-layout${prReportLayout===k?' active':''}" data-layout="${k}">${t}</button>`).join("")}${(isAdmin && prReportLayout==="tracker") ? `<button type="button" class="chip pr-sel-toggle${prSelMode?' active':''}">&#9745; Select</button>` : ""}</div>
+    ${(isAdmin && prSelMode && prReportLayout==="tracker") ? `<div style="display:flex;gap:8px;margin-top:8px;flex-wrap:wrap;"><button type="button" class="btn btn-light" id="prSelAll" style="padding:5px 12px;font-size:12px;">Select all shown (${prSelShown.length})</button><button type="button" class="btn btn-light" id="prSelNone" style="padding:5px 12px;font-size:12px;">Clear selection</button></div>` : ""}
     <div class="section-label" style="margin-top:10px;">${prReportLayout==="tracker" ? "Detailed tracker" : "By item"}</div>
     <div class="chips" style="margin-bottom:10px;">${filterChips}</div>
-    ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit, isAdmin)
+    ${prReportLayout==="tracker" ? prTrackerHtml(scopedJobs, new Set(locPaths), treeOrderIndex, allItems, prReportShowLimit, isAdmin, (isAdmin && prSelMode) ? prSelPaths : null)
       : locPaths.length ? rows : `<div class="hint" style="padding:10px 0;">No items match this filter.</div>`}
     ${locPaths.length > prReportShowLimit ? `<button type="button" class="btn btn-light" id="prReportShowMoreBtn" style="width:100%;margin:8px 0;">Show more (${locPaths.length - prReportShowLimit} more item(s))</button>` : ""}
     ${isAdmin ? `<div class="meta" id="prTimingLine" style="margin:8px 0;text-align:center;">${escapeHtml(prTimingHtml())}</div>` : ""}
@@ -8496,6 +8621,16 @@ function renderPrReportViewInner(){
     if(row) row.scrollIntoView({ behavior: "smooth", block: "center" });
   });
   box.querySelectorAll(".pr-report-layout").forEach(btn=> btn.addEventListener("click", ()=>{ prReportLayout = btn.dataset.layout; renderPrReportView(); }));
+  box.querySelectorAll(".pr-sel-toggle").forEach(b=> b.addEventListener("click", ()=>{ prSelMode = !prSelMode; prSelPaths = new Set(); renderPrReportView(); }));
+  const selAllBtn = document.getElementById("prSelAll");
+  if(selAllBtn) selAllBtn.addEventListener("click", ()=>{
+    prSelPaths = new Set(prSelShown.slice(0, PR_SEL_MAX));
+    if(prSelShown.length > PR_SEL_MAX) alert(`Only the first ${PR_SEL_MAX} items were selected (the limit for one action).`);
+    renderPrReportView();
+  });
+  const selNoneBtn = document.getElementById("prSelNone");
+  if(selNoneBtn) selNoneBtn.addEventListener("click", ()=>{ prSelPaths = new Set(); renderPrReportView(); });
+  prSelBarUpdate();
   const moreBtn = document.getElementById("prReportShowMoreBtn");
   if(moreBtn) moreBtn.addEventListener("click", ()=>{ prReportShowLimit += 100; renderPrReportView(); });
   restorePrReportScroll();
@@ -8515,6 +8650,17 @@ function renderPrReportViewInner(){
   // checklist collapsed.
   box.querySelectorAll(".pr-report-item-card").forEach(card=>{
     card.addEventListener("click", (ev)=>{
+      if(isAdmin && prSelMode){
+        const sp = card.getAttribute("data-report-item-path");
+        if(prSelPaths.has(sp)) prSelPaths.delete(sp);
+        else if(prSelPaths.size >= PR_SEL_MAX){ alert(`You can select up to ${PR_SEL_MAX} items at a time.`); return; }
+        else prSelPaths.add(sp);
+        const on = prSelPaths.has(sp), first = card.querySelector("td");
+        card.style.background = on ? "#dbeafe" : ""; if(first) first.style.background = on ? "#dbeafe" : "#fff";
+        const bx = card.querySelector(".pr-sel-box"); if(bx){ bx.style.background = on ? "#1B3A5C" : "#fff"; bx.innerHTML = on ? "&#10003;" : ""; }
+        prSelBarUpdate();
+        return;
+      }
       const qj = ev.target.closest("[data-qjob]"), qr = ev.target.closest("[data-qremark]");
       if(qj){ prOpenQuickJob(qj.getAttribute("data-qjob")); return; }
       if(qr){ prOpenQuickRemark(qr.getAttribute("data-qremark")); return; }
