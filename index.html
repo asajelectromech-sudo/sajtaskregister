@@ -7386,7 +7386,8 @@ function prSelSubmittedJobs(){ return prJobs.filter(j=> prSelPaths.has(j.unitPat
 function prSelRemarkedCount(){ let n = 0; prSelPaths.forEach(p=>{ const r = prRemarks.get(p); if(r && r.text) n++; }); return n; }
 function prSelBarUpdate(){
   let bar = document.getElementById("prSelBar");
-  if(!(isAdmin && prSelMode && prActiveTab === "report")){ if(bar) bar.remove(); return; }
+  const rv = document.getElementById("prReportView");
+  if(!(isAdmin && prSelMode && prActiveTab === "report")){ if(bar) bar.remove(); if(rv) rv.style.paddingBottom = ""; return; }
   if(!bar){
     bar = document.createElement("div"); bar.id = "prSelBar";
     bar.style.cssText = "position:fixed;left:0;right:0;bottom:0;z-index:99990;background:#fff;border-top:1px solid #d5dbe1;box-shadow:0 -4px 14px rgba(0,0,0,.18);padding:10px 12px;";
@@ -7402,6 +7403,7 @@ function prSelBarUpdate(){
   const btn = (id, label, col, off)=> `<button type="button" id="${id}" class="btn" ${off ? "disabled" : ""} style="flex:1;background:${col};color:#fff;font-weight:700;padding:9px 4px;${off ? "opacity:.45;" : ""}">${label}</button>`;
   bar.innerHTML = `<div style="font-weight:700;margin-bottom:8px;">${n} item${n===1?"":"s"} selected</div>
     <div style="display:flex;gap:6px;">${btn("prSelApprove", `Approve${sub ? " (" + sub + ")" : ""}`, "#1F7A5A", !sub)}${btn("prSelRemark", "Add remark", "#1B3A5C", !n)}${btn("prSelClear", `Clear remarks${rem ? " (" + rem + ")" : ""}`, "#b91c1c", !rem)}</div>`;
+  if(rv) rv.style.paddingBottom = (bar.offsetHeight + 24) + "px";   // keep the last rows scrollable above the bar
 }
 function prMassSummary(title, ok, fail, extra){
   alert(`${title}: ${ok} done, ${fail} failed.${extra ? "\n" + extra : ""}`);
