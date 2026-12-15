@@ -1116,6 +1116,8 @@ const LEGACY_STAFF_PERMISSIONS = {
   "progress.assign": true,
   "progress.close": true
 };
+// Deleting a remark (or saving an empty one) is for the admin and admin-approved staff only.
+function canDeleteRemark(){ return isAdmin || isAuthorizedStaffVerified; }
 function hasStaffPermission(key){
   if(isAdmin) return true;
   if(!isAuthorizedStaffVerified) return false;
@@ -1299,6 +1301,12 @@ function buildPdfFilename(prefix, items, siteFilterValue, fromValue, toValue, da
   return `${prefix}_${sanitizeForFilename(sitePart)}_${datePart}.pdf`;
 }
 
+// Image addresses that come from saved data are only used when they are a real photo (data:image/... or https://...)
+// with no quote or bracket characters, so a tampered record cannot break out of the src="..." attribute.
+function safeImg(v){
+  const t = String(v == null ? "" : v);
+  return /^(data:image\/[a-z0-9.+-]+;base64,[A-Za-z0-9+\/=]+|https:\/\/[^\s"'<>`]+)$/i.test(t) ? t : "";
+}
 function escapeHtml(str){
   return (str||"").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;" }[m]));
 }
@@ -2678,7 +2686,7 @@ function renderList(){
   list.innerHTML = items.map(s=>{
     const firstPhoto = s.openPhotos && s.openPhotos[0] ? s.openPhotos[0].url : null;
     const thumb = firstPhoto
-      ? `<img class="thumb" src="${firstPhoto}" alt="" />`
+      ? `<img class="thumb" src="${safeImg(firstPhoto)}" alt="" />`
       : `<div class="thumb-placeholder">📷</div>`;
     const badge = s.status === "open"
       ? `<span class="badge badge-open">Open</span>`
@@ -2887,7 +2895,7 @@ function renderWorkList(){
   list.innerHTML = items.map(s=>{
     const firstPhoto = s.beforePhotos && s.beforePhotos[0] ? s.beforePhotos[0].url : null;
     const thumb = firstPhoto
-      ? `<img class="thumb" src="${firstPhoto}" alt="" />`
+      ? `<img class="thumb" src="${safeImg(firstPhoto)}" alt="" />`
       : `<div class="thumb-placeholder">📷</div>`;
     const badge = s.status === "complete"
       ? `<span class="badge badge-complete">Closed</span>`
@@ -2965,7 +2973,7 @@ function openWorkDetail(id){
     <div class="detail-row"><b>Closed by:</b> ${s.closedBy ? escapeHtml(s.closedBy) : "—"}</div>
     <div class="detail-row"><b>Client checked:</b> ${s.clientChecked ? "Yes" : "No"}</div>
     ${s.clientName ? `<div class="detail-row"><b>Client name:</b> ${escapeHtml(s.clientName)}</div>` : ""}
-    ${s.clientSignature ? `<div class="section-label">Client signature</div><img class="detail-photo" src="${s.clientSignature}" style="background:#fff;border:1px solid var(--border);" />` : ""}
+    ${s.clientSignature ? `<div class="section-label">Client signature</div><img class="detail-photo" src="${safeImg(s.clientSignature)}" style="background:#fff;border:1px solid var(--border);" />` : ""}
   `;
   if(s.status === "incomplete"){
     html += `<div class="modal-actions"><button class="btn btn-primary" id="completeWorkBtn" style="width:100%;">Close this report</button></div>`;
@@ -3328,7 +3336,7 @@ function renderThumbs(areaId, photosArray, onChange, maxPhotos){
   const wrap = $(areaId+"_thumbs");
   wrap.innerHTML = photosArray.map((p,i)=>`
     <div class="pt-item">
-      <img src="${p.url}" alt="" />
+      <img src="${safeImg(p.url)}" alt="" />
       <button type="button" class="pt-remove" data-idx="${i}">&times;</button>
     </div>`).join("");
   wrap.querySelectorAll(".pt-remove").forEach(btn=>{
@@ -3746,7 +3754,7 @@ let signatureModalTarget = null; // "work" | "editWork"
 function renderSignaturePreview(prefix){
   const url = prefix === "work" ? workClientSignatureUrl : editWorkClientSignatureUrl;
   $(prefix + "SignaturePreview").innerHTML = url
-    ? `<img src="${url}" alt="Client signature" />`
+    ? `<img src="${safeImg(url)}" alt="Client signature" />`
     : `<div class="signature-placeholder">No signature captured yet</div>`;
   $(prefix + "SignatureOpenBtn").textContent = url ? "Retake signature" : "Add signature";
 }
@@ -4205,7 +4213,7 @@ function renderDailyImagePreviews(key){
   const images=Array.isArray(dailyImageDrafts[key]) ? dailyImageDrafts[key] : [];
   box.innerHTML=images.map((src,i)=>`
     <div style="position:relative;width:82px;">
-      <img src="${src}" style="width:82px;height:70px;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:block;" />
+      <img src="${safeImg(src)}" style="width:82px;height:70px;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:block;" />
       <button type="button" class="btn btn-red daily-image-remove" data-key="${escapeHtml(key)}" data-index="${i}" style="position:absolute;top:2px;right:2px;width:24px;height:24px;padding:0;border-radius:50%;font-size:14px;">×</button>
     </div>`).join("");
   box.querySelectorAll(".daily-image-remove").forEach(btn=>btn.addEventListener("click",()=>{
@@ -4391,7 +4399,7 @@ function renderDailyTaskList(){
                 const col=dailyTaskColumns.find(c=>c.key===key);
                 return (Array.isArray(imgs)?imgs:[]).slice(0,3).map((src,i)=>`
                   <a href="${src}" target="_blank" rel="noopener" title="${escapeHtml(col?col.label:key)} image ${i+1}">
-                    <img src="${src}" style="width:72px;height:62px;object-fit:cover;border-radius:7px;border:1px solid var(--border);" />
+                    <img src="${safeImg(src)}" style="width:72px;height:62px;object-fit:cover;border-radius:7px;border:1px solid var(--border);" />
                   </a>`);
               }).join("")}
             </div>` : ""}
@@ -6087,7 +6095,7 @@ function photoGalleryHtml(photos){
   if(!photos || photos.length === 0) return "";
   return photos.map(p=> `
     <div class="gallery-item">
-      <img class="detail-photo" src="${p.url}" />
+      <img class="detail-photo" src="${safeImg(p.url)}" />
       ${p.area ? `<div class="gallery-caption">${escapeHtml(p.area)}</div>` : ""}
     </div>
   `).join("");
@@ -7142,7 +7150,7 @@ function renderPrFillViewInner(){
       </label>
       <div style="display:flex;gap:8px;align-items:center;margin-top:6px;flex-wrap:wrap;">
         <button type="button" class="btn btn-navy" id="prItemRemarkSaveBtn" style="padding:6px 14px;">Save remark</button>
-        <button type="button" class="btn btn-red" id="prItemRemarkDeleteBtn" style="padding:6px 14px;" disabled>Delete remark</button>
+        ${canDeleteRemark() ? `<button type="button" class="btn btn-red" id="prItemRemarkDeleteBtn" style="padding:6px 14px;" disabled>Delete remark</button>` : ""}
         <span class="meta" id="prItemRemarkMeta">${cur && cur.text ? `Last saved by ${escapeHtml(String(cur.by||"").split("@")[0])}${cur.at && cur.at.toDate ? " on " + cur.at.toDate().toLocaleDateString("en-GB") : ""}` : ""}</span>
       </div></div></div>`;
   }
@@ -7176,6 +7184,7 @@ function renderPrFillViewInner(){
       const impBox = document.getElementById("prItemRemarkImportant");
       const imp = !!(impBox && impBox.checked);
       if(v === saved && imp === (cur0.important === true)) return;
+      if(!v && saved && !canDeleteRemark()){ rmIn.value = saved; return; }   // emptying the box would delete the remark
       try{
         await prSaveRemark(remarkPath, v, imp);
         const meta = document.getElementById("prItemRemarkMeta"); if(meta) meta.textContent = "Saved";
@@ -7188,12 +7197,12 @@ function renderPrFillViewInner(){
     rmIn.addEventListener("change", saveRm);
     // Delete remark is available only while the box has text.
     const delBtn = document.getElementById("prItemRemarkDeleteBtn");
-    const syncDel = ()=>{ delBtn.disabled = !rmIn.value.trim(); delBtn.style.opacity = delBtn.disabled ? "0.45" : "1"; };
+    const syncDel = ()=>{ if(!delBtn) return; delBtn.disabled = !rmIn.value.trim(); delBtn.style.opacity = delBtn.disabled ? "0.45" : "1"; };
     syncDel();
     rmIn.addEventListener("input", syncDel);
     // Keep the cursor in the box while tapping Delete, so the text is not auto-saved first.
-    delBtn.addEventListener("mousedown", e=> e.preventDefault());
-    delBtn.addEventListener("click", async ()=>{
+    if(delBtn) delBtn.addEventListener("mousedown", e=> e.preventDefault());
+    if(delBtn) delBtn.addEventListener("click", async ()=>{
       if(!confirm("Delete this remark?")) return;
       const typed = rmIn.value;
       const saved = (prRemarks.get(remarkPath) || {}).text || "";
@@ -7535,15 +7544,16 @@ function prOpenQuickRemark(path){
     <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-size:13px;font-weight:700;color:#b91c1c;cursor:pointer;"><input type="checkbox" id="prQRImp" ${cur.important ? "checked" : ""} style="width:18px;height:18px;" /> &#9888; Mark as important</label>
     <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap;">
       <button type="button" class="btn btn-navy" id="prQRSave" style="flex:1;">Save remark</button>
-      <button type="button" class="btn btn-red" id="prQRDelete" style="flex:1;" ${cur.text ? "" : "disabled"}>Delete remark</button>
+      ${canDeleteRemark() ? `<button type="button" class="btn btn-red" id="prQRDelete" style="flex:1;" ${cur.text ? "" : "disabled"}>Delete remark</button>` : ""}
     </div>`);
   const tx = $("prQRText"), del = $("prQRDelete");
-  tx.addEventListener("input", ()=>{ del.disabled = !tx.value.trim(); });
+  if(del) tx.addEventListener("input", ()=>{ del.disabled = !tx.value.trim(); });
   $("prQRSave").addEventListener("click", async ()=>{
+    if(!tx.value.trim() && cur.text && !canDeleteRemark()){ tx.value = cur.text; return; }
     try{ await prSaveRemark(path, tx.value, $("prQRImp").checked); prQuickClose(); }
     catch(err){ console.error(err); alert("Could not save the remark. Check your connection and try again."); }
   });
-  del.addEventListener("click", async ()=>{
+  if(del) del.addEventListener("click", async ()=>{
     if(!confirm("Delete this remark?")) return;
     try{ await prSaveRemark(path, "", false); prQuickClose(); }
     catch(err){ console.error(err); alert("Could not delete the remark. Check your connection and try again."); }
@@ -7584,7 +7594,7 @@ function prRenderJobPhotoPicker(jobId){
       <label>Photo (required for this job)</label>
       ${pending ? `
         <div style="position:relative;display:inline-block;">
-          <img src="${pending}" style="width:90px;height:90px;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:block;" />
+          <img src="${safeImg(pending)}" style="width:90px;height:90px;object-fit:cover;border-radius:8px;border:1px solid var(--border);display:block;" />
           <button type="button" class="btn btn-red pr-job-photo-remove" data-id="${jobId}" style="position:absolute;top:-8px;right:-8px;width:22px;height:22px;padding:0;border-radius:50%;font-size:12px;line-height:1;">&times;</button>
         </div>
       ` : `
@@ -7746,7 +7756,7 @@ function prRenderJobCard(j){
 function prRenderLogEntry(jobId, l){
   const label = `${escapeHtml(l.date||"")} &middot; <b>${escapeHtml(l.staffName||"")}</b>${l.savedBy ? ` <span style="color:var(--text-muted);font-weight:400;">(${escapeHtml(l.savedBy)})</span>` : ""}${l.completion ? " (Submitted as completed)" : ""}${l.approved ? " (Approved)" : ""}${l.rejected ? " (Rejected)" : ""}${l.adminClosed ? " (Closed by admin)" : ""}${l.note ? " — "+escapeHtml(l.note) : ""}`;
   const extrasHtml = (Array.isArray(l.extras) && l.extras.length) ? `<div class="meta">${l.extras.map(e=> `${escapeHtml(e.label)}: ${escapeHtml(e.value)}`).join(" &middot; ")}</div>` : "";
-  const photoHtml = l.photo ? `<div style="margin-top:4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${l.photo}" style="width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
+  const photoHtml = l.photo ? `<div style="margin-top:4px;"><a href="${safeImg(l.photo)}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${safeImg(l.photo)}" style="width:64px;height:64px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
   if(!isAdmin && !hasStaffPermission("progress.edit") && !hasStaffPermission("progress.delete")) return `<div class="detail-row">${label}${extrasHtml}${photoHtml}</div>`;
   return `<div class="detail-row" style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
     <span style="flex:1;">${label}${extrasHtml}${photoHtml}</span>
@@ -8301,7 +8311,7 @@ function prJobHistoryHtml(j, withPhotos){
     if(l.adminClosed) line += " (Closed by admin)";
     if(l.note) line += `: ${l.note}`;
     if(Array.isArray(l.extras) && l.extras.length) line += ` [${l.extras.map(e=> `${e.label}: ${e.value}`).join(" | ")}]`;
-    const photoHtml = (l.photo && !withPhotos) ? `<div class="meta" style="padding-left:12px;">&#128247; Photo attached - open the item to view it</div>` : l.photo ? `<div style="padding-left:12px;margin:2px 0 4px;"><a href="${l.photo}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${l.photo}" style="width:56px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
+    const photoHtml = (l.photo && !withPhotos) ? `<div class="meta" style="padding-left:12px;">&#128247; Photo attached - open the item to view it</div>` : l.photo ? `<div style="padding-left:12px;margin:2px 0 4px;"><a href="${safeImg(l.photo)}" download="job-photo-${escapeHtml(l.date||"photo")}.${prPhotoExt(l.photo)}" target="_blank" rel="noopener"><img src="${safeImg(l.photo)}" style="width:56px;height:56px;object-fit:cover;border-radius:6px;border:1px solid var(--border);" /></a></div>` : "";
     return `<div class="meta" style="padding-left:12px;">${escapeHtml(line)}</div>${photoHtml}`;
   }).join("");
   return `<div class="meta" style="margin-top:4px;"><b>${escapeHtml(j.jobLabel||"")} history:</b></div>${lines}`;
