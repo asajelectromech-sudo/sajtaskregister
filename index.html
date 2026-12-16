@@ -8900,51 +8900,67 @@ function prPdfManagementPages(pdf, jobs, ctx){
     }catch(e){ return null; }
   };
 
-  // ---- ring + counts + Key Message ----
+  // ---- Key Message: a boxed note with a navy edge ----
+  if(ctx.message){
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(10);
+    const mLines = pdf.splitTextToSize(ctx.message, W - 24);
+    const mh = 26 + mLines.length * 12.5;
+    pdf.setFillColor("#F3F6FA"); pdf.rect(M, y, W, mh, "F");
+    pdf.setFillColor(NAVY); pdf.rect(M, y, 4, mh, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(10.5); pdf.setTextColor(NAVY); pdf.text("Key Message", M + 14, y + 17);
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(10); pdf.setTextColor(INK); pdf.text(mLines, M + 14, y + 31);
+    y += mh + 12;
+  }
+  // ---- overall progress: ring with the counts beside it ----
   {
-    const ringImg = donutImg(all), top0 = y;
-    if(ringImg){ try{ pdf.addImage(ringImg, "PNG", M, y, 120, 120); }catch(e){} }
-    const rx = M + 138, rw = W - 138;
-    [["done","Done",all.done],["in_progress","In progress",all.in_progress],["submitted","Awaiting approval",all.submitted],["pending","Pending",all.pending]].filter(r=> !(ctx.client && r[0] === "submitted")).forEach((r, i)=>{
-      const ly = y + 14 + i * 16;
-      pdf.setFillColor(COL[r[0]]); pdf.rect(rx, ly - 8, 9, 9, "F");
-      pdf.setFont(undefined,"normal"); pdf.setFontSize(10); pdf.setTextColor(INK); pdf.text(`${r[1]}`, rx + 15, ly);
-      pdf.setFont(undefined,"bold"); pdf.text(Number(r[2]).toLocaleString("en-US"), rx + rw, ly, { align: "right" });
+    const ringImg = donutImg(all), ry0 = y;
+    if(ringImg){ try{ pdf.addImage(ringImg, "PNG", M, y, 118, 118); }catch(e){} }
+    const rx = M + 140, rw = W - 140;
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text("Overall progress", rx, y + 14);
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(8.5); pdf.setTextColor(GREY); pdf.text(`${Number(all.total).toLocaleString("en-US")} jobs in total`, rx, y + 27);
+    [["done","Done",all.done],["in_progress","In progress",all.in_progress],["submitted","Under review",all.submitted],["pending","Not started",all.pending]].filter(r=> !(ctx.client && r[0] === "submitted")).forEach((r, i)=>{
+      const ly = y + 50 + i * 19, p = all.total ? Math.round(r[2] / all.total * 100) : 0;
+      pdf.setFillColor(COL[r[0]]); pdf.rect(rx, ly - 9, 10, 10, "F");
+      pdf.setFont(undefined,"normal"); pdf.setFontSize(10); pdf.setTextColor(INK); pdf.text(r[1], rx + 17, ly);
+      pdf.setFont(undefined,"bold"); pdf.text(Number(r[2]).toLocaleString("en-US"), rx + rw - 40, ly, { align: "right" });
+      pdf.setFont(undefined,"normal"); pdf.setTextColor(GREY); pdf.text(p + "%", rx + rw, ly, { align: "right" });
     });
-    let ky = y + 84;
-    if(ctx.message){
-      pdf.setFont(undefined,"normal"); pdf.setFontSize(9.5);
-      const mLines = pdf.splitTextToSize(ctx.message, rw - 22).slice(0, 14), mh = 24 + mLines.length * 12;
-      pdf.setFillColor("#F3F6FA"); pdf.rect(rx, ky - 6, rw, mh, "F"); pdf.setFillColor(NAVY); pdf.rect(rx, ky - 6, 4, mh, "F");
-      pdf.setFont(undefined,"bold"); pdf.setFontSize(10); pdf.setTextColor(NAVY); pdf.text("Key Message", rx + 12, ky + 8);
-      pdf.setFont(undefined,"normal"); pdf.setFontSize(9.5); pdf.setTextColor(INK); pdf.text(mLines, rx + 12, ky + 22);
-      ky += mh;
-    }
-    y = Math.max(top0 + 130, ky) + 12;
     pdf.setTextColor(INK);
+    y += 134;
   }
 
-  // ---- progress by main item: one split bar each ----
+  // ---- progress by location: one bar per tower, riser (and room), all jobs ----
   {
-    const tops2 = groupBy(sorted, topOf);
-    y = need(y, 40); y = title("Progress by " + (tops2.size > 1 ? "main item" : "item"), y);
-    tops2.forEach((list, name)=>{
-      y = need(y, 34); const s = stat(list);
-      pdf.setFont(undefined,"bold"); pdf.setFontSize(10); pdf.setTextColor(INK); pdf.text(trunc(name, 300), M, y + 8);
-      pdf.setFont(undefined,"normal"); pdf.setFontSize(9); pdf.setTextColor("#33424F");
-      pdf.text(`${s.done} / ${s.total} done · ${s.total ? Math.round(s.done / s.total * 100) : 0}%`, M + W, y + 8, { align: "right" });
-      let bx = M; const bw = W, by = y + 13;
-      pdf.setFillColor("#E1E6EB"); pdf.roundedRect(M, by, bw, 11, 5.5, 5.5, "F");
-      [["done", s.done], ["in_progress", s.in_progress], ["submitted", s.submitted]].forEach(([k, n])=>{
-        if(!n || !s.total) return; const w = bw * n / s.total;
-        pdf.setFillColor(k === "done" ? "#2E9D5B" : k === "in_progress" ? "#F0B040" : "#7FA6DB"); pdf.rect(bx, by, w, 11, "F"); bx += w;
-      });
-      y += 34;
+    const maxD = ctx.rooms ? 3 : 2, locs = new Map();
+    sorted.forEach(j=>{
+      const sg = String(j.unitLabel || j.unitPath).split(" / "), o = ord[j.unitPath] ?? 1e9;
+      for(let d = 1; d <= Math.min(maxD, sg.length); d++){
+        const key = sg.slice(0, d).join(" / ");
+        let r = locs.get(key); if(!r){ r = { depth: d, label: sg[d - 1], done: 0, total: 0, ord: o }; locs.set(key, r); }
+        r.total++; if(j.status === "done") r.done++; r.ord = Math.min(r.ord, o);
+      }
     });
-    y += 6; pdf.setTextColor(INK);
+    const rowsL = Array.from(locs.values()).sort((a, b)=> a.ord - b.ord || a.depth - b.depth);
+    if(rowsL.length){
+      y = need(y, 40); y = title("Progress by location", y);
+      rowsL.forEach(r=>{
+        y = need(y, 20);
+        const ind = (r.depth - 1) * 14, bh = r.depth === 1 ? 11 : 8, pc = r.total ? Math.round(r.done / r.total * 100) : 0;
+        pdf.setFont(undefined, r.depth === 1 ? "bold" : "normal"); pdf.setFontSize(r.depth === 1 ? 10 : 9); pdf.setTextColor(INK);
+        pdf.text(trunc(r.label, 130 - ind), M + ind, y + 9);
+        const bx = M + 150, bw = W - 150 - 95;
+        pdf.setFillColor("#E1E6EB"); pdf.roundedRect(bx, y + (11 - bh) / 2 + 1, bw, bh, bh / 2, bh / 2, "F");
+        if(r.done > 0){ pdf.setFillColor(r.depth === 1 ? "#2E9D5B" : "#7BC79A"); pdf.roundedRect(bx, y + (11 - bh) / 2 + 1, Math.max(bh, bw * r.done / r.total), bh, bh / 2, bh / 2, "F"); }
+        pdf.setFont(undefined, r.depth === 1 ? "bold" : "normal"); pdf.setFontSize(9); pdf.setTextColor("#33424F");
+        pdf.text(`${r.done} / ${r.total} \u00B7 ${pc}%`, M + W, y + 9, { align: "right" });
+        pdf.setTextColor(INK);
+        y += r.depth === 1 ? 20 : 16;
+      });
+      y += 16;
+    }
   }
 
-  // ---- milestone cards: gauge, count and the split by main item ----
+  // ---- milestone cards: percentage, count and the split by main item ----
   const vitalJobs = sorted.filter(j=> ctx.vital && ctx.vital.has(prJobNameKey(j.jobLabel)));
   if(vitalJobs.length){
     const byV = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel)), cards = [];
@@ -8956,7 +8972,7 @@ function prPdfManagementPages(pdf, jobs, ctx){
         const ok = js.every(j=> j.status === "done"); if(ok) d++;
         const tn = topOf(js[0]); const o = byTop.get(tn) || { d: 0, t: 0 }; o.t++; if(ok) o.d++; byTop.set(tn, o);
       });
-      cards.push({ name: String(list[0].jobLabel || "").trim(), d, t: units.size, split: Array.from(byTop.entries()).map(([n, o])=> `${n} ${o.t ? Math.round(o.d / o.t * 100) : 0}%`).join("  ·  ") });
+      cards.push({ name: String(list[0].jobLabel || "").trim(), d, t: units.size, split: Array.from(byTop.entries()).map(([n, o])=> `${n} ${o.t ? Math.round(o.d / o.t * 100) : 0}%`).join("  \u00B7  ") });
     });
     y = need(y, 110); y = starTitle("Milestones", y);
     const cw2 = (W - 10) / 2;
@@ -8976,42 +8992,6 @@ function prPdfManagementPages(pdf, jobs, ctx){
     y += 4;
   }
 
-
-  const tops = groupBy(sorted, topOf);
-  const areas = groupBy(sorted, areaOf);
-
-  // ---- remarks highlighted for management ----
-  const drawRemarkBox = (remarkList, heading, K)=>{
-  if(remarkList.length){
-    const shown = remarkList.slice(0, 14);
-    pdf.setFont(undefined,"normal"); pdf.setFontSize(8.5);
-    const ents = shown.map(r=>({
-      lab: pdf.splitTextToSize(r.label, 185),
-      txt: pdf.splitTextToSize(r.text + (r.by ? `  (${String(r.by).split("@")[0]}${r.date ? ", " + r.date : ""})` : ""), W - 24 - 200)
-    }));
-    const hs = ents.map(e=> Math.max(e.lab.length, e.txt.length) * 10.5 + 8);
-    const boxH = 32 + hs.reduce((a, b)=> a + b, 0) + (remarkList.length > shown.length ? 14 : 0);
-    y = need(y + 4, boxH + 6);
-    pdf.setFillColor(K.fill); pdf.setDrawColor(K.stroke); pdf.rect(M, y, W, boxH, "FD");
-    pdf.setFillColor(K.bar); pdf.rect(M, y, 4, boxH, "F");
-    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(K.ink); pdf.text(`${heading} (${remarkList.length})`, M + 14, y + 19);
-    let ry = y + 32;
-    ents.forEach((e, i)=>{
-      pdf.setDrawColor(K.line); pdf.line(M + 12, ry - 4, M + W - 12, ry - 4);
-      pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(e.lab, M + 14, ry + 6);
-      pdf.setFont(undefined,"normal"); pdf.text(e.txt, M + 214, ry + 6);
-      ry += hs[i];
-    });
-    if(remarkList.length > shown.length){ pdf.setFontSize(8); pdf.setTextColor(K.ink); pdf.text(`+ ${remarkList.length - shown.length} more remark(s) - see the tracker pages`, M + 14, ry + 6); }
-    pdf.setTextColor(INK); pdf.setDrawColor(LINE);
-    y += boxH + 8;
-  }
-  };
-  const allRemarks = ctx.remarks || [];
-  drawRemarkBox(allRemarks.filter(r=> r.important), "IMPORTANT remarks", { fill:"#FDE8E8", stroke:"#E08A8A", bar:"#B91C1C", ink:"#991B1B", line:"#F2C1C1" });
-
-  // ---- page 2 of the summary: milestone detail (only when there is something to show) ----
-  if(vitalJobs.length || allRemarks.some(r=> !r.important)) y = newPage("MILESTONE DETAIL");
   // ---- milestone detail: units done / total for the whole project, each tower, riser (and room) ----
   if(vitalJobs.length){
     const byVital = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel));
@@ -9054,6 +9034,38 @@ function prPdfManagementPages(pdf, jobs, ctx){
     });
   }
 
+  const tops = groupBy(sorted, topOf);
+  const areas = groupBy(sorted, areaOf);
+
+  // ---- remarks highlighted for management ----
+  const drawRemarkBox = (remarkList, heading, K)=>{
+  if(remarkList.length){
+    const shown = remarkList.slice(0, 14);
+    pdf.setFont(undefined,"normal"); pdf.setFontSize(8.5);
+    const ents = shown.map(r=>({
+      lab: pdf.splitTextToSize(r.label, 185),
+      txt: pdf.splitTextToSize(r.text + (r.by ? `  (${String(r.by).split("@")[0]}${r.date ? ", " + r.date : ""})` : ""), W - 24 - 200)
+    }));
+    const hs = ents.map(e=> Math.max(e.lab.length, e.txt.length) * 10.5 + 8);
+    const boxH = 32 + hs.reduce((a, b)=> a + b, 0) + (remarkList.length > shown.length ? 14 : 0);
+    y = need(y + 4, boxH + 6);
+    pdf.setFillColor(K.fill); pdf.setDrawColor(K.stroke); pdf.rect(M, y, W, boxH, "FD");
+    pdf.setFillColor(K.bar); pdf.rect(M, y, 4, boxH, "F");
+    pdf.setFont(undefined,"bold"); pdf.setFontSize(11); pdf.setTextColor(K.ink); pdf.text(`${heading} (${remarkList.length})`, M + 14, y + 19);
+    let ry = y + 32;
+    ents.forEach((e, i)=>{
+      pdf.setDrawColor(K.line); pdf.line(M + 12, ry - 4, M + W - 12, ry - 4);
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(e.lab, M + 14, ry + 6);
+      pdf.setFont(undefined,"normal"); pdf.text(e.txt, M + 214, ry + 6);
+      ry += hs[i];
+    });
+    if(remarkList.length > shown.length){ pdf.setFontSize(8); pdf.setTextColor(K.ink); pdf.text(`+ ${remarkList.length - shown.length} more remark(s) - see the tracker pages`, M + 14, ry + 6); }
+    pdf.setTextColor(INK); pdf.setDrawColor(LINE);
+    y += boxH + 8;
+  }
+  };
+  const allRemarks = ctx.remarks || [];
+  drawRemarkBox(allRemarks.filter(r=> r.important), "IMPORTANT remarks", { fill:"#FDE8E8", stroke:"#E08A8A", bar:"#B91C1C", ink:"#991B1B", line:"#F2C1C1" });
   drawRemarkBox(allRemarks.filter(r=> !r.important), "Remarks to note", { fill:"#FFF4E5", stroke:"#E0A458", bar:"#B45309", ink:"#8A4A06", line:"#F0D9A8" });
   pdf.text(ctx.footer || "Detailed pages follow after the summary pages.", M, 815);
 
@@ -9071,7 +9083,7 @@ function prPdfManagementPages(pdf, jobs, ctx){
     if(im){ try{ pdf.addImage(im, "PNG", cx0 + 10, cy0 + 10, 64, 64); }catch(e){} }
     pdf.setFont(undefined,"bold"); pdf.setFontSize(10); pdf.setTextColor(NAVY);
     pdf.text(trunc(`${nm} - ${st.total} jobs`, cardW - 96), cx0 + 86, cy0 + 20);
-    [["Done", st.done, COL.done],["In progress", st.in_progress, COL.in_progress],["Awaiting approval", st.submitted, COL.submitted],["Pending", st.pending, COL.pending]].forEach((q, k)=>{
+    [["Done", st.done, COL.done],["In progress", st.in_progress, COL.in_progress],["Under review", st.submitted, COL.submitted],["Not started", st.pending, COL.pending]].forEach((q, k)=>{
       const qx = cx0 + 86 + (k % 2) * 80, qy = cy0 + 34 + Math.floor(k / 2) * 24;
       pdf.setFillColor(q[2]); pdf.rect(qx, qy, 3, 19, "F");
       pdf.setFont(undefined,"bold"); pdf.setFontSize(12); pdf.setTextColor(INK); pdf.text(String(q[1]), qx + 7, qy + 9);
@@ -9366,7 +9378,7 @@ function prPdfTrackerPages(pdf, jobs, ctx){
   });
 
   function legend(y){
-    const items = [[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Awaiting approval"],[-1,"No such job"]];
+    const items = [[0,"Not started"],[1,"In progress"],[2,"Completed"],[3,"Under review"],[-1,"No such job"]];
     pdf.setFont(undefined,"bold"); pdf.setFontSize(7.5); pdf.setFillColor("#E6A700"); pdf.rect(M + W - 234, y - 4.5, 16, 9, "F"); starShape2(M + W - 226, y, 3.2, "#FFFFFF"); pdf.setTextColor(INK); pdf.text("Milestone job  |  header: done / total jobs, %", M + W - 214, y + 2.5);
     let x = M;
     pdf.setFont(undefined,"normal"); pdf.setFontSize(7.5); pdf.setTextColor(INK);
@@ -9599,9 +9611,9 @@ async function prDownloadPdf(sections){
   [
     `Total jobs: ${totalJobs}`,
     `Completed: ${doneN} (${pct(doneN)}%)`,
-    `Awaiting approval: ${submittedN} (${pct(submittedN)}%)`,
+    `Under review: ${submittedN} (${pct(submittedN)}%)`,
     `In progress: ${progressN} (${pct(progressN)}%)`,
-    `Pending: ${pendingN} (${pct(pendingN)}%)`
+    `Not started: ${pendingN} (${pct(pendingN)}%)`
   ].forEach(line=>{ pdf.text(line, margin, y); y += lineHeight; });
   y += 16;
 
