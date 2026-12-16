@@ -8960,78 +8960,84 @@ function prPdfManagementPages(pdf, jobs, ctx){
     }
   }
 
-  // ---- milestone cards: percentage, count and the split by main item ----
+  // ---- milestones: small gauges (percentage + units) and one compact grid: locations x milestones ----
   const vitalJobs = sorted.filter(j=> ctx.vital && ctx.vital.has(prJobNameKey(j.jobLabel)));
   if(vitalJobs.length){
-    const byV = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel)), cards = [];
+    const byV = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel)), ms = [];
+    const maxD = ctx.rooms ? 99 : 1, locs = new Map(); let ovOrd = 0;
     byV.forEach(list=>{
       const units = new Map();
-      list.forEach(j=>{ if(!units.has(j.unitPath)) units.set(j.unitPath, []); units.get(j.unitPath).push(j); });
-      let d = 0; const byTop = new Map();
-      units.forEach(js=>{
-        const ok = js.every(j=> j.status === "done"); if(ok) d++;
-        const tn = topOf(js[0]); const o = byTop.get(tn) || { d: 0, t: 0 }; o.t++; if(ok) o.d++; byTop.set(tn, o);
-      });
-      cards.push({ name: String(list[0].jobLabel || "").trim(), d, t: units.size, split: Array.from(byTop.entries()).map(([n, o])=> `${n} ${o.t ? Math.round(o.d / o.t * 100) : 0}%`).join("  \u00B7  ") });
-    });
-    y = need(y, 110); y = starTitle("Milestones", y);
-    const cw2 = (W - 10) / 2;
-    for(let i = 0; i < cards.length; i += 2){
-      y = need(y, 108);
-      [cards[i], cards[i + 1]].forEach((c, k)=>{
-        if(!c) return;
-        const cx = M + k * (cw2 + 10), pc = c.t ? Math.round(c.d / c.t * 100) : 0;
-        pdf.setFillColor("#FFF8E1"); pdf.setDrawColor("#E6A700"); pdf.roundedRect(cx, y, cw2, 98, 5, 5, "FD");
-        const gi = gaugeImg(pc); if(gi){ try{ pdf.addImage(gi, "PNG", cx + cw2 / 2 - 52, y + 6, 104, 60); }catch(e){} }
-        pdf.setFont(undefined,"bold"); pdf.setFontSize(10); pdf.setTextColor(INK); pdf.text(trunc(c.name, cw2 - 16), cx + cw2 / 2, y + 79, { align: "center" });
-        pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(trunc(`${c.d} / ${c.t} items  ·  ${c.split}`, cw2 - 12), cx + cw2 / 2, y + 91, { align: "center" });
-      });
-      y += 108;
-    }
-    pdf.setDrawColor(LINE); pdf.setTextColor(INK);
-    y += 4;
-  }
-
-  // ---- milestone detail: units done / total for the whole project, each tower, riser (and room) ----
-  if(vitalJobs.length){
-    const byVital = groupBy(vitalJobs, j=> prJobNameKey(j.jobLabel));
-    const maxDepth = ctx.rooms ? 3 : 2;
-    byVital.forEach(list=>{
-      const units = new Map();
-      list.forEach(j=>{ const k = j.unitPath; if(!units.has(k)) units.set(k, { label: String(j.unitLabel || j.unitPath), jobs: [] }); units.get(k).jobs.push(j); });
-      const rows = new Map(); let ovDone = 0, ovTotal = 0;
+      list.forEach(j=>{ if(!units.has(j.unitPath)) units.set(j.unitPath, { label: String(j.unitLabel || j.unitPath), jobs: [] }); units.get(j.unitPath).jobs.push(j); });
+      const m = { name: String(list[0].jobLabel || "").trim(), d: 0, t: 0, cells: new Map() }; ms.push(m);
       units.forEach((u, p)=>{
-        const done = u.jobs.every(j=> j.status === "done");
-        ovTotal++; if(done) ovDone++;
+        const ok = u.jobs.every(j=> j.status === "done"); m.t++; if(ok) m.d++;
         const sg = u.label.split(" / "), o = ord[p] ?? 1e9;
-        for(let d = 1; d <= Math.min(maxDepth, sg.length); d++){
+        for(let d = 1; d <= Math.min(maxD, sg.length); d++){
           const key = sg.slice(0, d).join(" / ");
-          let r = rows.get(key); if(!r){ r = { depth: d, label: sg[d - 1], done: 0, total: 0, ord: o }; rows.set(key, r); }
-          r.total++; if(done) r.done++; r.ord = Math.min(r.ord, o);
+          let r = locs.get(key); if(!r){ r = { depth: d, label: sg[d - 1], ord: o }; locs.set(key, r); }
+          r.ord = Math.min(r.ord, o);
+          const c = m.cells.get(key) || { d: 0, t: 0 }; c.t++; if(ok) c.d++; m.cells.set(key, c);
         }
       });
-      const lines = Array.from(rows.values()).sort((a, b)=> a.ord - b.ord || a.depth - b.depth);
-      const name = String(list[0].jobLabel || "").trim();
-      y = need(y, 16 + 17 * Math.min(lines.length + 2, 6));
-      y = starTitle("Milestone progress - " + name, y);
-      const drawRow = (label, indent, d, t, bg, bold)=>{
-        y = need(y, 16);
-        if(bg){ pdf.setFillColor(bg); pdf.rect(M, y - 10, W, 15, "F"); }
-        pdf.setFont(undefined, bold ? "bold" : "normal"); pdf.setFontSize(9); pdf.setTextColor(INK);
-        pdf.text(trunc(label, 260), M + 6 + indent, y);
-        pdf.text(`${d} / ${t}`, M + W - 70, y, { align: "right" });
-        pdf.text((t ? Math.round(d / t * 100) : 0) + "%", M + W - 8, y, { align: "right" });
-        y += 15;
-      };
-      pdf.setFillColor(NAVY); pdf.rect(M, y - 10, W, 15, "F");
-      pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor("#FFFFFF");
-      pdf.text("Location", M + 6, y); pdf.text("Items done / total", M + W - 70, y, { align: "right" }); pdf.text("%", M + W - 8, y, { align: "right" });
-      y += 15;
-      drawRow("Overall project", 0, ovDone, ovTotal, "#FFF3CD", true);
-      lines.forEach(r=> drawRow(r.label, (r.depth - 1) * 14, r.done, r.total, r.depth === 1 ? "#E8EEF5" : null, r.depth === 1));
-      pdf.setTextColor(INK);
-      y += 12;
     });
+    const pcOf = (d, t)=> t ? Math.round(d / t * 100) : 0;
+    const barCol = p=> p >= 70 ? "#2E9D5B" : p >= 30 ? "#F0B040" : "#D23B3B";
+    y = need(y, 120); y = starTitle("Milestones", y);
+    // gauges: 4 across
+    const per = 4, gw = (W - (per - 1) * 8) / per;
+    for(let i = 0; i < ms.length; i += per){
+      y = need(y, 84);
+      ms.slice(i, i + per).forEach((m, k)=>{
+        const cx = M + k * (gw + 8), pc = pcOf(m.d, m.t);
+        pdf.setFillColor("#FFF8E1"); pdf.setDrawColor("#E6A700"); pdf.roundedRect(cx, y, gw, 76, 4, 4, "FD");
+        const gi = gaugeImg(pc); if(gi){ try{ pdf.addImage(gi, "PNG", cx + gw / 2 - 31, y + 4, 62, 36); }catch(e){} }
+        pdf.setFont(undefined,"bold"); pdf.setFontSize(9); pdf.setTextColor(INK); pdf.text(trunc(m.name, gw - 8), cx + gw / 2, y + 54, { align: "center" });
+        pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(`${m.d} / ${m.t} units`, cx + gw / 2, y + 67, { align: "center" });
+      });
+      y += 84;
+    }
+    pdf.setDrawColor(LINE); pdf.setTextColor(INK);
+    // legend
+    y = need(y + 4, 60);
+    [["#2E9D5B","70-100%"],["#F0B040","30-69%"],["#D23B3B","0-29%"]].forEach((l, i)=>{ pdf.setFillColor(l[0]); pdf.rect(M + i * 64, y - 7, 9, 9, "F"); pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(INK); pdf.text(l[1], M + i * 64 + 13, y); });
+    pdf.setTextColor(GREY); pdf.text("Bar length = % done   |   under each %: units done / total", M + 200, y);
+    pdf.setTextColor(INK); y += 10;
+    // grid
+    const lw = Math.max(90, Math.min(150, W * 0.28)), cw = (W - lw) / ms.length, rh = 24, GL = "#9AA5B1";
+    const head = ()=>{
+      pdf.setFillColor(NAVY); pdf.rect(M, y, W, 18, "F");
+      pdf.setFont(undefined,"bold"); pdf.setFontSize(8.5); pdf.setTextColor("#FFFFFF");
+      pdf.text("Location", M + 6, y + 12);
+      ms.forEach((m, i)=> pdf.text(trunc(m.name, cw - 6), M + lw + i * cw + cw / 2, y + 12, { align: "center" }));
+      y += 18; pdf.setTextColor(INK);
+    };
+    head();
+    const rowsG = [{ depth: 0, label: "Overall project", cells: ms.map(m=> ({ d: m.d, t: m.t })) }];
+    Array.from(locs.entries()).sort((a, b)=> a[1].ord - b[1].ord || a[1].depth - b[1].depth).forEach(([key, r])=>{
+      rowsG.push({ depth: r.depth, label: r.label, cells: ms.map(m=> m.cells.get(key) || { d: 0, t: 0 }) });
+    });
+    rowsG.forEach(r=>{
+      if(y + rh > 800){ y = newPage(); head(); }
+      const bg = r.depth === 0 ? "#FFF3CD" : r.depth === 1 ? "#E8EEF5" : null;
+      if(bg){ pdf.setFillColor(bg); pdf.rect(M, y, W, rh, "F"); }
+      pdf.setDrawColor(GL); pdf.setLineWidth(0.5); pdf.rect(M, y, W, rh, "S"); pdf.setDrawColor(NAVY); pdf.setLineWidth(1.5); pdf.line(M + lw, y, M + lw, y + rh); pdf.setLineWidth(0.5); pdf.setDrawColor(GL);
+      pdf.setFont(undefined, r.depth <= 1 ? "bold" : "normal"); pdf.setFontSize(r.depth <= 1 ? 9 : 8.5); pdf.setTextColor(INK);
+      const ind = r.depth > 1 ? (r.depth - 1) * 10 : 0;
+      pdf.text(trunc((r.depth === 2 ? "- " : r.depth > 2 ? "· " : "") + r.label, lw - 10 - ind), M + 6 + ind, y + 15);
+      r.cells.forEach((c, i)=>{
+        const x = M + lw + i * cw;
+        if(i) { pdf.setDrawColor(GL); pdf.line(x, y, x, y + rh); }
+        if(!c.t){ pdf.setFont(undefined,"normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text("-", x + cw / 2, y + 14, { align: "center" }); pdf.setTextColor(INK); return; }
+        const p = pcOf(c.d, c.t);
+        pdf.setFont(undefined,"bold"); pdf.setFontSize(9); pdf.setTextColor(INK); pdf.text(p + "%", x + 4, y + 10);
+        pdf.setFont(undefined,"normal"); pdf.setFontSize(7); pdf.setTextColor("#555555"); pdf.text(`${c.d}/${c.t}`, x + cw - 4, y + 10, { align: "right" });
+        pdf.setFillColor("#E1E6EB"); pdf.rect(x + 4, y + 15, cw - 8, 4, "F");
+        if(p > 0){ pdf.setFillColor(barCol(p)); pdf.rect(x + 4, y + 15, (cw - 8) * p / 100, 4, "F"); }
+      });
+      y += rh;
+    });
+    pdf.setDrawColor(LINE); pdf.setTextColor(INK);
+    y += 14;
   }
 
   const tops = groupBy(sorted, topOf);
