@@ -8805,7 +8805,6 @@ function prPdfManagementPages(pdf, jobs, ctx){
   const trunc = (s, w)=>{ s = String(s==null ? "" : s); const a = pdf.splitTextToSize(s, w); return a.length > 1 ? a[0].replace(/\s+$/,"") + "..." : (a[0] || ""); };
   const segs = j=> String(j.unitLabel || "").split(" / ");
   const topOf = j=> segs(j)[0] || "(no item)";
-  const areaOf = j=> segs(j).slice(0,2).join(" / ") || "(no item)";
   const dt = v=>{ if(!v) return null; if(v.toDate) return v.toDate(); const d = new Date(v); return isNaN(d) ? null : d; };
   const dkey = d=> d.getFullYear() + "-" + String(d.getMonth()+1).padStart(2,"0") + "-" + String(d.getDate()).padStart(2,"0");
   const shortDate = k=>{ const p = k.split("-"); const m = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"][Number(p[1])-1] || ""; return `${p[2]} ${m}`; };
@@ -8831,18 +8830,6 @@ function prPdfManagementPages(pdf, jobs, ctx){
     pdf.text(t, M, y);
     pdf.setFont(undefined,"normal"); pdf.setTextColor(INK);
     return y + 16;
-  }
-  function barRow(label, done, total, y, color){
-    const pct = total ? Math.round(done/total*100) : 0;
-    pdf.setFontSize(9); pdf.setFont(undefined,"bold"); pdf.setTextColor(INK);
-    pdf.text(trunc(label, 165), M, y + 10);
-    pdf.setFont(undefined,"normal");
-    pdf.setFillColor("#E6EAEE"); pdf.rect(M+175, y, 230, 12, "F");
-    if(done > 0){ pdf.setFillColor(color || COL.done); pdf.rect(M+175, y, Math.max(1.5, 230*done/total), 12, "F"); }
-    pdf.setTextColor("#33424F");
-    pdf.text(`${done} / ${total}   ${pct}%`, M+W, y + 10, { align:"right" });
-    pdf.setTextColor(INK);
-    return y + 19;
   }
   function stat(list){
     const s = { total:list.length, done:0, submitted:0, in_progress:0, pending:0 };
@@ -8878,7 +8865,6 @@ function prPdfManagementPages(pdf, jobs, ctx){
   const ord = ctx.order || {};
   const sorted = jobs.slice().sort((a,b)=> (ord[a.unitPath] ?? 1e9) - (ord[b.unitPath] ?? 1e9));
   const all = stat(sorted);
-  const pctOf = n=> all.total ? (n/all.total*100).toFixed(1).replace(/\.0$/,"") + "%" : "0%";
 
   // ================= PAGE 1 =================
   let y = header("MANAGEMENT SUMMARY");
@@ -9041,7 +9027,6 @@ function prPdfManagementPages(pdf, jobs, ctx){
   }
 
   const tops = groupBy(sorted, topOf);
-  const areas = groupBy(sorted, areaOf);
 
   // ---- remarks highlighted for management ----
   const drawRemarkBox = (remarkList, heading, K)=>{
@@ -9642,29 +9627,6 @@ async function prDownloadPdf(sections){
   // wrapping to the next line if it runs past maxWidth, so the job name
   // and status can each get their own highlight color instead of one flat
   // block of plain text.
-  function prPdfDrawSegments(segments, x, yStart, maxWidth, lineH){
-    let curX = x, curY = yStart;
-    segments.forEach(seg=>{
-      pdf.setFont(undefined, seg.bold ? "bold" : "normal");
-      if(curX + pdf.getTextWidth(seg.text) > x + maxWidth && curX > x){
-        curY += lineH;
-        curX = x;
-      }
-      if(curY > 780){ pdf.addPage(); curY = 50; }
-      const w = pdf.getTextWidth(seg.text);
-      if(seg.highlight){
-        pdf.setFillColor(seg.highlight);
-        pdf.rect(curX - 1, curY - 8, w + 2, 11, "F");
-      }
-      pdf.setTextColor(seg.color || "#111111");
-      pdf.text(seg.text, curX, curY);
-      curX += w;
-    });
-    pdf.setTextColor("#111111");
-    pdf.setFont(undefined, "normal");
-    return curY + lineH;
-  }
-
   locPaths.forEach((path, locIdx)=>{
     const u = byLoc[path];
     if(y > 720){ pdf.addPage(); y = 50; }
@@ -9927,7 +9889,6 @@ async function prRenameNode(id, label){
   await prSaveTree({ nodes });
 }
 
-async function prDeleteNode(id){ return prDeleteNodesBulk([id]); }
 
 // Deletes items AND everything under them. Order matters: the jobs go first,
 // in batches, using the jobs already loaded for this project (no whole-database
