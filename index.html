@@ -869,6 +869,7 @@
       <button class="chip active" data-pr-tab="fill">Job Update</button>
       <button class="chip" data-pr-tab="report">Job Status</button>
       <button class="chip" data-pr-tab="notif">Notifications<span id="prNotifTabBadge"></span></button>
+      <button class="chip" data-pr-tab="manpower" id="prManpowerTabBtn" style="display:none;">Manpower</button>
     </div>
     <div class="toolbar" id="prCustomizeRow" style="display:none;">
       <button class="btn btn-navy" id="prCustomizeBtn" style="width:100%;">Customize (admin)</button>
@@ -877,6 +878,7 @@
     <div id="prFillView"></div>
     <div id="prReportView" style="display:none;"></div>
     <div id="prNotifView" style="display:none;"></div>
+    <div id="prManpowerView" style="display:none;"></div>
   </div>
 </div>
 
@@ -6596,14 +6598,15 @@ const PR_PDF_SECTIONS = [
   ["tracker", "Detailed tracker", "items across jobs with circles, technician, remarks"],
   ["register", "Detailed job register", "full history + photos (longer to make, bigger file)"],
   ["client", "Client copy", "counts 'awaiting approval' as in progress on the summary pages"],
-  ["rooms", "Show all levels", "adds the third level (e.g. every room under each riser) to the milestone table"]
+  ["rooms", "Show all levels", "adds the third level (e.g. every room under each riser) to the milestone table"],
+  ["manpower", "Manpower (internal)", "people per day and man-days per job; always left out when Client copy is ticked"]
 ];
 // Simple by default: summary page + detailed tracker. Everything else is ticked only when wanted.
-let prPdfSections = { summary: true, stage: false, staff: false, tracker: true, register: false, rooms: false, client: false };
+let prPdfSections = { summary: true, stage: false, staff: false, tracker: true, register: false, rooms: false, client: false, manpower: false };
 try{ const s = JSON.parse(localStorage.getItem("prPdfSections2") || "null"); if(s && typeof s === "object") prPdfSections = { ...prPdfSections, ...s }; }catch(e){}
 function prPdfSectionsHtml(){
   return `<div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin:0 0 12px;"><div class="section-label" style="margin:0 0 4px;">Include in the PDF</div>`
-    + PR_PDF_SECTIONS.map(([k, title, desc])=> `<label style="display:flex;gap:10px;align-items:flex-start;padding:5px 0;cursor:pointer;font-size:13px;line-height:1.3;"><input type="checkbox" class="pr-pdf-sec" data-sec="${k}" ${prPdfSections[k] ? "checked" : ""} style="width:19px;height:19px;flex-shrink:0;margin-top:1px;" /><span><b>${title}</b><br><span class="hint" style="font-size:11.5px;">${desc}</span></span></label>`).join("")
+    + PR_PDF_SECTIONS.filter(([k])=> k !== "manpower" || prCanManpower()).map(([k, title, desc])=> `<label style="display:flex;gap:10px;align-items:flex-start;padding:5px 0;cursor:pointer;font-size:13px;line-height:1.3;"><input type="checkbox" class="pr-pdf-sec" data-sec="${k}" ${prPdfSections[k] ? "checked" : ""} style="width:19px;height:19px;flex-shrink:0;margin-top:1px;" /><span><b>${title}</b><br><span class="hint" style="font-size:11.5px;">${desc}</span></span></label>`).join("")
     + `</div>`;
 }
 // Called last: drops the blank first page when there are no portrait summary pages, then numbers every page.
@@ -6784,6 +6787,7 @@ function prScheduleRender(){
     prRenderTimer = null;
     if(prActiveTab === "report") renderPrReportView();
     else if(prActiveTab === "notif") renderPrNotifView();
+    else if(prActiveTab === "manpower"){ if(!prMpForm) renderPrManpowerView(); }
     else if(prFillMode === "overview") prRenderOverview();
     else renderPrJobsChecklist();
     if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
@@ -6835,6 +6839,7 @@ function openProgressReport(projectId, projectName){
   prCurrentProjectName = projectName || "Project";
   $("prTitle").textContent = `Progress Report — ${prCurrentProjectName}`;
   $("prCustomizeRow").style.display = isAdmin ? "flex" : "none";
+  $("prManpowerTabBtn").style.display = prCanManpower() ? "" : "none";
   prSelectedPath = [];
   prExpandedJobId = null;
   prJobDrafts = {};
@@ -6864,6 +6869,7 @@ function openProgressReport(projectId, projectName){
 function prCleanupListeners(){
   prSelMode = false; prSelPaths = new Set(); try{ prSelBarUpdate(); }catch(e){}
   if(prRemarksUnsub){ prRemarksUnsub(); prRemarksUnsub = null; }
+  if(prManpowerUnsub){ prManpowerUnsub(); prManpowerUnsub = null; }
   if(prMsgUnsub){ prMsgUnsub(); prMsgUnsub = null; }
   if(prTreeListenerUnsub){ prTreeListenerUnsub(); prTreeListenerUnsub = null; }
   if(prJobsListenerUnsub){ prJobsListenerUnsub(); prJobsListenerUnsub = null; }
@@ -6877,6 +6883,19 @@ function startPrListeners(){
   prJobsRaw = [];
   prJobs = [];
   prRemarks = new Map();
+  prManpower = new Map(); prMpForm = null; prMpFrom = ""; prMpTo = "";
+  if(prActiveTab === "manpower" && !prCanManpower()) prSetActiveTab("fill");
+  if(prCanManpower()){
+    prManpowerUnsub = onSnapshot(query(collection(db, "progressManpower"), where("projectId", "==", prCurrentProjectId)), snap=>{
+      const m = new Map();
+      snap.docs.forEach(d=>{
+        const x = d.data(); if(!x.date) return;
+        m.set(x.date, { total: Number(x.total) || 0, lines: Array.isArray(x.lines) ? x.lines.map(l=> ({ job: String(l.job || ""), count: Number(l.count) || 0 })) : [], note: String(x.note || ""), by: x.updatedBy || "", at: x.updatedAt || null });
+      });
+      prManpower = m;
+      if(prActiveTab === "manpower"){ if(prMpForm) prMpCapture(); renderPrManpowerView(); }   // keep what is being typed
+    }, err=> console.error("progressManpower listener:", err));
+  }
   prMgmtMessage = { text: "", by: "", at: null };
   prLoadT0 = performance.now(); prLoadInfo = null; prTreeSecs = null; prLastDrawMs = null;
 
@@ -6984,6 +7003,7 @@ function prRestoreReportReturn(){
   apply(); setTimeout(apply, 60);
 }
 function prSetActiveTab(tab){
+  try{ if(prMpForm) prMpCapture(); }catch(e){}   // remember an open manpower form before switching tabs
   prQuickClose();
   if(tab !== "fill") prReturnToReport = false;
   prActiveTab = tab;
@@ -6991,10 +7011,12 @@ function prSetActiveTab(tab){
   $("prFillView").style.display = tab==="fill" ? "block" : "none";
   $("prReportView").style.display = tab==="report" ? "block" : "none";
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
+  $("prManpowerView").style.display = tab==="manpower" ? "block" : "none";
   prRenderMsgBox();
   prSelBarUpdate();
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
+  if(tab==="manpower") renderPrManpowerView();
   if(tab==="fill"){ if(prFillMode==="overview") renderPrFillView(); else renderPrJobsChecklist(); }
 }
 $("prTabs").querySelectorAll(".chip").forEach(chip=>{
@@ -7016,6 +7038,218 @@ function prGoBackToTracker(){
   if(top && top.fromReport && prMobileHistory.length > 1){ history.back(); return; }   // same as the phone back button
   prSetActiveTab("report");
   prRestoreReportReturn();
+}
+
+// ---------- MANPOWER (internal: admin and admin-approved staff only) ----------
+// One record per project per day: the total number of people who worked that day, optionally split
+// by job. It is for the company's own reference (total man-days used on a project) and never goes into
+// the client copy of the PDF. Stored in "progressManpower" (id = projectId__YYYY-MM-DD).
+let prManpower = new Map();      // "YYYY-MM-DD" -> { total, lines:[{job,count}], note, by, at }
+let prManpowerUnsub = null;
+let prMpForm = null;             // null = form closed; otherwise { date, total, lines, note, existing }
+let prMpFrom = "", prMpTo = "";
+function prCanManpower(){ return !!(isAdmin || isAuthorizedStaffVerified); }
+function prMpDocId(date){ return `${prCurrentProjectId}__${date}`; }
+function prMpToday(){ const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`; }
+function prMpLabel(date){
+  try{ return new Date(date + "T00:00:00").toLocaleDateString("en-GB", { weekday: "short", day: "2-digit", month: "short", year: "numeric" }); }
+  catch(e){ return date; }
+}
+function prMpEntries(from, to){
+  return Array.from(prManpower.entries()).map(([date, e])=> ({ date, ...e }))
+    .filter(e=> (!from || e.date >= from) && (!to || e.date <= to))
+    .sort((a, b)=> b.date.localeCompare(a.date));
+}
+function prMpStats(list){
+  const worked = list.filter(e=> e.total > 0);
+  const total = worked.reduce((s, e)=> s + e.total, 0);
+  const byJob = new Map();
+  list.forEach(e=> (e.lines || []).forEach(l=> byJob.set(l.job, (byJob.get(l.job) || 0) + l.count)));
+  return {
+    total, days: worked.length,
+    avg: worked.length ? Math.round(total / worked.length * 10) / 10 : 0,
+    peak: worked.reduce((m, e)=> Math.max(m, e.total), 0),
+    byJob: Array.from(byJob.entries()).sort((a, b)=> b[1] - a[1])
+  };
+}
+function prMpLinesText(e){ return (e.lines || []).map(l=> `${l.job} ${l.count}`).join("  |  "); }
+async function prMpWrite(date, total, lines, note){
+  await setDoc(doc(db, "progressManpower", prMpDocId(date)), {
+    projectId: prCurrentProjectId, date, total, lines, note,
+    updatedBy: currentUser ? (currentUser.email || null) : null,
+    updatedAt: serverTimestamp()
+  });
+}
+function prMpOpenForm(date){
+  const e = prManpower.get(date);
+  prMpForm = { date, total: e ? String(e.total) : "", lines: e ? e.lines.map(l=> ({ job: l.job, count: String(l.count) })) : [], note: e ? e.note : "", existing: !!e };
+}
+// Read what is typed in the form into prMpForm, so a live update or a re-draw never loses it.
+function prMpCapture(){
+  const f = prMpForm; if(!f) return;
+  const g = id=> document.getElementById(id);
+  if(g("prMpTotal")) f.total = g("prMpTotal").value;
+  if(g("prMpNote")) f.note = g("prMpNote").value;
+  const jobs = document.querySelectorAll(".pr-mp-job"), counts = document.querySelectorAll(".pr-mp-count");
+  if(jobs.length || g("prMpTotal")) f.lines = Array.from(jobs).map((el, i)=> ({ job: el.value, count: counts[i] ? counts[i].value : "" }));
+}
+async function prMpSaveForm(){
+  prMpCapture();
+  const f = prMpForm, err = $("prMpError"); err.textContent = "";
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(f.date)){ err.textContent = "Pick the date."; return; }
+  const total = Number(f.total);
+  if(String(f.total).trim() === "" || !Number.isInteger(total) || total < 0 || total > 5000){ err.textContent = "Enter the total number of people (a whole number, 0 or more)."; return; }
+  const lines = []; let sum = 0;
+  for(const l of f.lines){
+    const job = String(l.job || "").trim(), hasCount = String(l.count).trim() !== "";
+    if(!job && !hasCount) continue;
+    const c = Number(l.count);
+    if(!job || !Number.isInteger(c) || c < 1){ err.textContent = "Each job line needs a job name and a number of people (1 or more)."; return; }
+    lines.push({ job: job.slice(0, 80), count: c }); sum += c;
+  }
+  if(lines.length > 30){ err.textContent = "At most 30 job lines per day."; return; }
+  if(sum > total){ err.textContent = `The job lines add up to ${sum}, which is more than the total of ${total}.`; return; }
+  const btn = $("prMpSaveBtn"); btn.disabled = true;
+  try{
+    await prMpWrite(f.date, total, lines, String(f.note || "").trim().slice(0, 300));
+    prMpForm = null; renderPrManpowerView();
+  }catch(e){
+    console.error(e); err.textContent = "Could not save. Check your connection and try again."; btn.disabled = false;
+  }
+}
+function prMpExport(){
+  const list = prMpEntries(prMpFrom, prMpTo).slice().reverse(), st = prMpStats(list);
+  downloadExcel(`Manpower_${sanitizeForFilename(prCurrentProjectName)}_${fmtDateOnly()}.xlsx`, [
+    { name: "Daily manpower", rows: [["Date", "Total people", "Job lines", "Note", "Entered by"], ...list.map(e=> [e.date, e.total, prMpLinesText(e), e.note, e.by])] },
+    { name: "By job", rows: [["Job", "Man-days"], ...st.byJob.map(([j, c])=> [j, c])] },
+    { name: "Totals", rows: [["Man-days (total)", st.total], ["Days recorded", st.days], ["Average per day", st.avg], ["Most in one day", st.peak]] }
+  ]);
+}
+function renderPrManpowerView(){
+  const box = $("prManpowerView"); if(!box) return;
+  if(!prCanManpower()){ box.innerHTML = `<div class="hint" style="padding:12px 0;">Manpower is only for the admin and admin-approved staff.</div>`; return; }
+  const list = prMpEntries(prMpFrom, prMpTo), st = prMpStats(list);
+  const kpi = (v, l)=> `<div style="flex:1;min-width:70px;border:1px solid var(--border);border-radius:10px;padding:8px 10px;"><div style="font-size:18px;font-weight:700;color:var(--navy);">${v}</div><div class="meta">${l}</div></div>`;
+  const inp = "padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;font-size:14px;";
+  const names = Array.from(new Set(prJobs.map(j=> String(j.jobLabel || "").trim()).filter(Boolean))).sort((a, b)=> a.localeCompare(b));
+  let html = `<div class="meta" style="color:#b45309;background:#fff4e5;border-radius:6px;padding:5px 8px;margin:6px 0 10px;">Internal - manpower is never included in the client copy of the PDF.</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">${kpi(st.total, "Man-days (total)")}${kpi(st.days, "Days recorded")}${kpi(st.avg, "Average per day")}${kpi(st.peak, "Most in one day")}</div>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-bottom:10px;"><span class="meta">Period</span>
+      <input type="date" id="prMpFrom" value="${prMpFrom}" style="${inp}" /> <span class="meta">to</span> <input type="date" id="prMpTo" value="${prMpTo}" style="${inp}" />
+      ${(prMpFrom || prMpTo) ? `<button type="button" class="btn btn-light" id="prMpClear" style="padding:6px 12px;">All days</button>` : ""}</div>`;
+  if(prMpForm){
+    const f = prMpForm;
+    html += `<div class="card" style="margin-bottom:10px;border-left:4px solid var(--navy);"><div class="card-body">
+      <div class="section-label" style="margin:0 0 8px;">${f.existing ? "Edit manpower" : "Add manpower"}</div>
+      <div class="meta" style="margin-bottom:4px;">DATE</div><input type="date" id="prMpDate" value="${f.date}" style="${inp}width:100%;margin-bottom:10px;" />
+      <div class="meta" style="margin-bottom:4px;">TOTAL PEOPLE WORKING THAT DAY</div><input type="number" inputmode="numeric" min="0" max="5000" id="prMpTotal" value="${escapeHtml(f.total)}" style="${inp}width:100%;font-weight:700;margin-bottom:10px;" />
+      <div class="meta" style="margin-bottom:4px;">FOR WHICH JOBS (OPTIONAL)</div>
+      <datalist id="prMpJobNames">${names.map(n=> `<option value="${escapeHtml(n)}"></option>`).join("")}</datalist>
+      ${f.lines.map((l, i)=> `<div style="display:flex;gap:6px;margin-bottom:6px;"><input type="text" class="pr-mp-job" list="prMpJobNames" placeholder="Job" value="${escapeHtml(l.job)}" style="${inp}flex:1;min-width:0;" /><input type="number" inputmode="numeric" min="1" class="pr-mp-count" placeholder="People" value="${escapeHtml(l.count)}" style="${inp}width:78px;" /><button type="button" class="btn btn-light pr-mp-del-line" data-i="${i}" style="padding:4px 10px;">&times;</button></div>`).join("")}
+      <button type="button" class="btn btn-light" id="prMpAddLine" style="width:100%;margin-bottom:10px;">+ Add job line</button>
+      <div class="meta" style="margin-bottom:4px;">NOTE (OPTIONAL)</div><textarea id="prMpNote" rows="2" maxlength="300" placeholder="e.g. 4 from subcontractor" style="${inp}width:100%;margin-bottom:10px;">${escapeHtml(f.note)}</textarea>
+      <div class="error-text" id="prMpError"></div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;"><button type="button" class="btn btn-navy" id="prMpSaveBtn" style="flex:1;">Save</button><button type="button" class="btn btn-light" id="prMpCancel">Cancel</button>${f.existing ? `<button type="button" class="btn btn-red" id="prMpDelete">Delete this day</button>` : ""}</div>
+    </div></div>`;
+  }else{
+    html += `<button type="button" class="btn btn-navy" id="prMpAdd" style="width:100%;margin-bottom:10px;">+ Add manpower</button>`;
+  }
+  html += list.length
+    ? list.map(e=> `<div class="card" style="margin-bottom:6px;"><div class="card-body" style="display:flex;gap:10px;align-items:center;">
+        <div style="width:112px;font-weight:600;font-size:13px;">${escapeHtml(prMpLabel(e.date))}</div>
+        <div style="width:48px;font-weight:700;font-size:18px;color:var(--navy);">${e.total}</div>
+        <div class="meta" style="flex:1;">${escapeHtml(prMpLinesText(e).replace(/  \|  /g, " · "))}${e.note ? `<div>${escapeHtml(e.note)}</div>` : ""}</div>
+        <button type="button" class="btn btn-light pr-mp-edit" data-date="${e.date}" style="padding:4px 12px;">Edit</button></div></div>`).join("")
+    : `<div class="hint" style="padding:10px 0;">No manpower recorded${(prMpFrom || prMpTo) ? " in this period" : " yet"}.</div>`;
+  if(st.byJob.length) html += `<div class="section-label" style="margin-top:12px;">By job (man-days from the job lines)</div><div class="meta" style="line-height:1.7;">${st.byJob.map(([j, c])=> `<b>${escapeHtml(j)}</b> ${c}`).join(" &middot; ")}</div>`;
+  if(list.length) html += `<button type="button" class="btn btn-light" id="prMpExport" style="width:100%;margin-top:12px;">Download Excel</button>`;
+  box.innerHTML = html;
+
+  const on = (id, ev, fn)=>{ const el = document.getElementById(id); if(el) el.addEventListener(ev, fn); };
+  on("prMpAdd", "click", ()=>{ prMpOpenForm(prMpToday()); renderPrManpowerView(); });
+  on("prMpCancel", "click", ()=>{ prMpForm = null; renderPrManpowerView(); });
+  on("prMpSaveBtn", "click", prMpSaveForm);
+  on("prMpAddLine", "click", ()=>{ prMpCapture(); prMpForm.lines.push({ job: "", count: "" }); renderPrManpowerView(); });
+  box.querySelectorAll(".pr-mp-del-line").forEach(b=> b.addEventListener("click", ()=>{ prMpCapture(); prMpForm.lines.splice(Number(b.getAttribute("data-i")), 1); renderPrManpowerView(); }));
+  on("prMpDate", "change", ()=>{
+    const d = $("prMpDate").value; if(!d || !prMpForm) return;
+    if(prManpower.has(d)) prMpOpenForm(d);               // that day already has an entry: edit it
+    else{ prMpCapture(); prMpForm.date = d; prMpForm.existing = false; }
+    renderPrManpowerView();
+  });
+  on("prMpDelete", "click", async ()=>{
+    if(!(await confirmDelete(`Delete the manpower recorded for ${prMpLabel(prMpForm.date)}?`))) return;
+    try{ await deleteDoc(doc(db, "progressManpower", prMpDocId(prMpForm.date))); prMpForm = null; renderPrManpowerView(); }
+    catch(e){ console.error(e); $("prMpError").textContent = "Could not delete. Check your connection and try again."; }
+  });
+  box.querySelectorAll(".pr-mp-edit").forEach(b=> b.addEventListener("click", ()=>{ prMpOpenForm(b.getAttribute("data-date")); renderPrManpowerView(); box.scrollIntoView && document.getElementById("prMpTotal") && document.getElementById("prMpTotal").scrollIntoView({ block: "center" }); }));
+  on("prMpFrom", "change", ()=>{ prMpFrom = $("prMpFrom").value; renderPrManpowerView(); });
+  on("prMpTo", "change", ()=>{ prMpTo = $("prMpTo").value; renderPrManpowerView(); });
+  on("prMpClear", "click", ()=>{ prMpFrom = ""; prMpTo = ""; renderPrManpowerView(); });
+  on("prMpExport", "click", prMpExport);
+}
+
+// PDF section "Manpower (internal)": totals, per-job man-days and the day-by-day table.
+function prPdfManpowerPages(pdf, entries, ctx){
+  const M = 40, W = 515, NAVY = "#1B3A5C", INK = "#0F1F2E", GREY = "#4A5A6A", LINE = "#D5DCE3";
+  const st = prMpStats(entries);
+  const trunc = (s, w)=>{ const a = pdf.splitTextToSize(String(s == null ? "" : s), w); return a.length > 1 ? a[0].replace(/\s+$/, "") + "..." : (a[0] || ""); };
+  function header(){
+    pdf.addPage("a4", "p");
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(8); pdf.setTextColor(GREY);
+    pdf.text("SAJ PROJECT PROGRESS REPORT  |  MANPOWER (INTERNAL)", M, 44);
+    pdf.setFont(undefined, "normal"); pdf.text("Generated " + ctx.generated, M + W, 44, { align: "right" });
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(17); pdf.setTextColor(INK); pdf.text(trunc(ctx.project, 440), M, 64);
+    pdf.setDrawColor(NAVY); pdf.setLineWidth(2); pdf.line(M, 72, M + W, 72); pdf.setLineWidth(0.5);
+    pdf.setFillColor("#FFF4E5"); pdf.setDrawColor("#E0A458"); pdf.rect(M, 82, W, 18, "FD");
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor("#8A4A06");
+    pdf.text("Internal - for the company only. Leave this section out of the client copy." + (ctx.period ? "   Period: " + ctx.period : ""), M + 8, 94);
+    pdf.setTextColor(INK); pdf.setDrawColor(LINE);
+    return 116;
+  }
+  let y = header();
+  const kp = [[st.total, "Man-days (total)"], [st.days, "Days recorded"], [st.avg, "Average per day"], [st.peak, "Most in one day"]];
+  const kw = (W - 3 * 8) / 4;
+  kp.forEach((k, i)=>{
+    const x = M + i * (kw + 8);
+    pdf.setDrawColor(LINE); pdf.rect(x, y, kw, 50); pdf.setFillColor(NAVY); pdf.rect(x, y, kw, 3, "F");
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(18); pdf.setTextColor(INK); pdf.text(String(k[0]), x + 8, y + 28);
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(k[1], x + 8, y + 42);
+  });
+  y += 70;
+  if(st.byJob.length){
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text("By job (man-days from the job lines)", M, y); y += 14;
+    const mx = st.byJob[0][1] || 1;
+    st.byJob.slice(0, 14).forEach(([j, c])=>{
+      if(y > 790){ y = header(); }
+      pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(trunc(j, 190), M, y + 9);
+      pdf.setFillColor("#E6EAEE"); pdf.rect(M + 200, y, 250, 11, "F"); pdf.setFillColor(NAVY); pdf.rect(M + 200, y, Math.max(1.5, 250 * c / mx), 11, "F");
+      pdf.setFont(undefined, "normal"); pdf.text(String(c), M + W, y + 9, { align: "right" });
+      y += 17;
+    });
+    y += 22;
+  }
+  function tHead(yy){
+    pdf.setFillColor(NAVY); pdf.rect(M, yy, W, 18, "F"); pdf.setTextColor("#FFFFFF"); pdf.setFont(undefined, "bold"); pdf.setFontSize(8);
+    pdf.text("Date", M + 6, yy + 12); pdf.text("People", M + 92, yy + 12); pdf.text("Jobs", M + 140, yy + 12); pdf.text("Note", M + 350, yy + 12);
+    pdf.setTextColor(INK); return yy + 18;
+  }
+  if(y > 740) y = header();
+  pdf.setFont(undefined, "bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text("Day by day", M, y); y += 8;
+  y = tHead(y + 4);
+  entries.forEach((e, i)=>{
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8);
+    const jl = pdf.splitTextToSize(prMpLinesText(e).replace(/  \|  /g, ", ") || "-", 200).slice(0, 3);
+    const nl = pdf.splitTextToSize(e.note || "", 160).slice(0, 3);
+    const h = Math.max(jl.length, nl.length, 1) * 10 + 8;
+    if(y + h > 800){ y = header(); y = tHead(y); }
+    if(i % 2 === 0){ pdf.setFillColor("#F3F5F7"); pdf.rect(M, y, W, h, "F"); }
+    pdf.setTextColor(INK); pdf.setFont(undefined, "bold"); pdf.text(prMpLabel(e.date), M + 6, y + 12);
+    pdf.setFontSize(10); pdf.text(String(e.total), M + 92, y + 12);
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.text(jl, M + 140, y + 12); pdf.text(nl, M + 350, y + 12);
+    y += h;
+  });
+  pdf.setTextColor(INK); pdf.setFont(undefined, "normal");
 }
 
 // ---------- REPORT ENTRY: "Job Overview" (matrix with quick edit) ----------
@@ -9545,7 +9779,8 @@ async function prDownloadPdf(sections){
     order: treeOrderIndex, labels: labelsByPath, remarks: remarkList, vital: prVitalNames(), rooms: !!S.rooms, client: !!S.client,
     footer: "Detailed tracker pages follow after the summary pages." + (withRegister ? " The full job history and photos follow after the tracker." : "")
   };
-  if(!(S.summary || S.stage || S.staff || S.tracker || S.register)){ alert("Tick at least one section to include in the PDF."); return; }
+  const wantManpower = !!(S.manpower && !S.client && prCanManpower());   // never in the client copy
+  if(!(S.summary || S.stage || S.staff || S.tracker || S.register || wantManpower)){ alert("Tick at least one section to include in the PDF."); return; }
   const anyMgmt = !!(S.summary || S.stage || S.staff);
   if(anyMgmt){
     const rg = prPdfManagementPages(pdf, scopedJobs, pdfCtx);
@@ -9555,6 +9790,11 @@ async function prDownloadPdf(sections){
     });
   }
   if(S.tracker) prPdfTrackerPages(pdf, scopedJobs, { project: pdfCtx.project, generated: pdfCtx.generated, order: treeOrderIndex, labels: labelsByPath, remarks: remarkMap, vital: pdfCtx.vital });
+  if(wantManpower){
+    const mpList = prMpEntries(prReportDateFrom || "", prReportDateTo || "").slice().reverse();
+    if(mpList.length) prPdfManpowerPages(pdf, mpList, { project: prCurrentProjectName, generated: new Date().toLocaleString("en-GB"), period: (prReportDateFrom || prReportDateTo) ? `${prReportDateFrom || "start"} to ${prReportDateTo || "today"}` : "" });
+    else alert("No manpower is recorded for this project (or period), so that section was left out.");
+  }
   if(!withRegister){
     prPdfFinish(pdf, anyMgmt);
     pdf.save(`SAJ_Progress_Report_${sanitizeForFilename(prCurrentProjectName)}_${fmtDateOnly()}.pdf`);
