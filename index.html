@@ -242,6 +242,7 @@
       <button class="chip active" data-archive-view="active">Active</button>
       <button class="chip" data-archive-view="archived">Archived</button>
     </div>
+    <div id="projectDashboard"></div>
     <div class="toolbar">
       <button class="btn btn-primary" id="newProjectBtn" style="display:none;">+ New Project</button>
     </div>
@@ -282,6 +283,9 @@
   <div class="modal">
     <h2>New Project</h2>
     <div class="field"><label>Project name</label><input id="projectNameInput" type="text" placeholder="Project name" /></div>
+    <div class="field"><label>Start date (optional)</label><input id="projectStartInput" type="date" /></div>
+    <div class="field"><label>Target finish (optional)</label><input id="projectTargetInput" type="date" /></div>
+    <div class="field"><label>Project manager (optional)</label><input id="projectManagerInput" type="text" placeholder="Name" /></div>
     <div class="error-text" id="projectError"></div>
     <div class="modal-actions"><button class="btn btn-light" data-close="newProjectModal">Cancel</button><button class="btn btn-primary" id="saveProjectBtn">Save</button></div>
   </div>
@@ -369,6 +373,9 @@
     <button class="close-x" data-close="editProjectModal">&times;</button>
     <h2>Edit Project Report</h2>
     <div class="field"><label>Project name</label><input id="editProjectNameInput" type="text" /></div>
+    <div class="field"><label>Start date (optional)</label><input id="editProjectStartInput" type="date" /></div>
+    <div class="field"><label>Target finish (optional)</label><input id="editProjectTargetInput" type="date" /></div>
+    <div class="field"><label>Project manager (optional)</label><input id="editProjectManagerInput" type="text" placeholder="Name" /></div>
     <div class="error-text" id="editProjectError"></div>
     <div class="modal-actions">
       <button class="btn btn-light" data-close="editProjectModal">Cancel</button>
@@ -954,12 +961,215 @@
 
 <script type="module">
 import { initializeApp } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-app.js";
+
+// ---------- PROJECT DASHBOARD (top of the main Project Reports tab) ----------
+// Shown to the admin and admin-approved staff only (it includes manpower and approvals).
+// It does not download the jobs: it asks the database for COUNTS per project, plus the small
+// remarks and manpower collections, so it stays quick. Projects can carry an optional start date,
+// target finish and manager (Edit project); with dates the timeline and On track / At risk / Delayed
+// status work. Without dates a project is simply Not started / In progress / Completed.
+let dashData = null, dashLoading = false, dashError = "";
+let dashFilter = { status: "all", manager: "all", project: "all" };
+const DASH_COL = { completed: "#123354", ontrack: "#1F7A5A", atrisk: "#D99A1E", delayed: "#B91C1C", progress: "#2F5D9E", notstarted: "#9AA6B2" };
+const DASH_LABEL = { completed: "Completed", ontrack: "On track", atrisk: "At risk", delayed: "Delayed", progress: "In progress", notstarted: "Not started" };
+function dashCanSee(){ return !!(isAdmin || isAuthorizedStaffVerified); }
+function dashToday(){ const d = new Date(); d.setHours(0, 0, 0, 0); return d; }
+function dashParse(s){ if(!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ""))) return null; const d = new Date(s + "T00:00:00"); return isNaN(d) ? null : d; }
+function dashFmt(d){ return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }); }
+
+async function dashLoad(force){
+  if(!dashCanSee() || dashLoading) return;
+  if(!force && dashData && (Date.now() - dashData.at) < 120000) return;
+  dashLoading = true; dashError = ""; renderDashboard();
+  try{
+    const projs = visibleProjects();
+    const count = async (pid, status)=>{
+      const q = status
+        ? query(collection(db, "progressJobs"), where("projectId", "==", pid), where("status", "==", status))
+        : query(collection(db, "progressJobs"), where("projectId", "==", pid));
+      return (await getCountFromServer(q)).data().count;
+    };
+    const jobs = new Map();
+    await Promise.all(projs.map(async p=>{
+      const [total, done, inprog, sub] = await Promise.all([count(p.id), count(p.id, "done"), count(p.id, "in_progress"), count(p.id, "submitted")]);
+      jobs.set(p.id, { total, done, inprog, sub });
+    }));
+    const [remSnap, mpSnap] = await Promise.all([
+      getDocs(collection(db, "progressRemarks")).catch(()=> null),
+      getDocs(collection(db, "progressManpower")).catch(()=> null)
+    ]);
+    const remarks = new Map(), manpower = new Map();
+    if(remSnap) remSnap.docs.forEach(d=>{
+      const x = d.data(); if(!x.projectId || !String(x.text || "").trim()) return;
+      const r = remarks.get(x.projectId) || { open: 0, imp: 0 }; r.open++; if(x.important) r.imp++; remarks.set(x.projectId, r);
+    });
+    if(mpSnap) mpSnap.docs.forEach(d=>{
+      const x = d.data(); if(!x.projectId) return;
+      const m = manpower.get(x.projectId) || { days: 0, total: 0, peak: 0, peakDate: "" };
+      const t = Number(x.total) || 0; m.total += t; if(t > 0) m.days++; if(t > m.peak){ m.peak = t; m.peakDate = x.date || ""; }
+      manpower.set(x.projectId, m);
+    });
+    dashData = { at: Date.now(), jobs, remarks, manpower };
+  }catch(err){
+    console.error("Dashboard load:", err); dashError = "Could not load the dashboard numbers. Check your connection and press Refresh.";
+  }
+  dashLoading = false; renderDashboard();
+}
+
+function dashInfo(p){
+  const j = (dashData && dashData.jobs.get(p.id)) || { total: 0, done: 0, inprog: 0, sub: 0 };
+  const tasks = allProjectTasks.filter(t=> t.projectId === p.id);
+  const tDone = tasks.filter(t=> t.status === "approved").length;
+  const tWait = tasks.filter(t=> t.status === "pending" && t.completedAt).length;
+  const total = j.total + tasks.length, done = j.done + tDone;
+  const pct = total ? Math.round(done / total * 100) : 0;
+  const start = dashParse(p.startDate), target = dashParse(p.targetDate), today = dashToday();
+  let elapsed = null;
+  if(start && target && target > start) elapsed = Math.max(0, Math.min(100, Math.round((today - start) / (target - start) * 100)));
+  let status;
+  if(total && pct >= 100) status = "completed";
+  else if(target && today > target) status = "delayed";
+  else if(elapsed !== null) status = (pct < elapsed - 15) ? "atrisk" : "ontrack";
+  else status = pct > 0 ? "progress" : "notstarted";
+  return {
+    p, j, nTasks: tasks.length, tDone, tWait, tOpen: tasks.filter(t=> t.status === "pending" && !t.completedAt).length,
+    total, done, pct, awaiting: j.sub + tWait, start, target, elapsed, status,
+    rm: (dashData && dashData.remarks.get(p.id)) || { open: 0, imp: 0 },
+    mp: (dashData && dashData.manpower.get(p.id)) || { days: 0, total: 0, peak: 0, peakDate: "" }
+  };
+}
+
+function dashRing(parts, size, sw, centre, sub){
+  const r = (size - sw) / 2, C = 2 * Math.PI * r, cx = size / 2; let off = 0;
+  let s = `<svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" style="flex-shrink:0;"><circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="#E6EAEE" stroke-width="${sw}"/>`;
+  parts.forEach(([frac, col])=>{
+    if(frac <= 0) return; const d = Math.min(frac, 1) * C;
+    s += `<circle cx="${cx}" cy="${cx}" r="${r}" fill="none" stroke="${col}" stroke-width="${sw}" stroke-dasharray="${d.toFixed(1)} ${C.toFixed(1)}" stroke-dashoffset="${(-off).toFixed(1)}" transform="rotate(-90 ${cx} ${cx})"/>`; off += d;
+  });
+  s += `<text x="${cx}" y="${cx + (sub ? 2 : 6)}" text-anchor="middle" font-size="${size > 90 ? 21 : 15}" font-weight="700" fill="#123354">${escapeHtml(centre)}</text>`;
+  if(sub) s += `<text x="${cx}" y="${cx + 16}" text-anchor="middle" font-size="9.5" fill="#647082">${escapeHtml(sub)}</text>`;
+  return s + `</svg>`;
+}
+
+function renderDashboard(){
+  const box = $("projectDashboard"); if(!box) return;
+  if(!dashCanSee()){ box.innerHTML = ""; return; }
+  const card = "background:#fff;border:1px solid var(--border);border-radius:14px;padding:14px 16px;";
+  const archived = projectArchiveView === "archived";
+  const base = visibleProjects().filter(p=> !!p.archived === archived).map(dashInfo);
+  const managers = Array.from(new Set(base.map(i=> String(i.p.manager || "").trim()).filter(Boolean))).sort();
+  let list = base.filter(i=> (dashFilter.status === "all" || i.status === dashFilter.status)
+    && (dashFilter.manager === "all" || String(i.p.manager || "").trim() === dashFilter.manager)
+    && (dashFilter.project === "all" || i.p.id === dashFilter.project));
+  const sel = "padding:8px 10px;border:1px solid var(--border);border-radius:10px;font-family:inherit;font-size:13px;background:#fff;min-width:0;";
+  const filters = `<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:12px;">
+    <select id="dashStatus" style="${sel}"><option value="all">Status: all</option>${Object.keys(DASH_LABEL).map(k=> `<option value="${k}"${dashFilter.status === k ? " selected" : ""}>${DASH_LABEL[k]}</option>`).join("")}</select>
+    ${managers.length ? `<select id="dashManager" style="${sel}"><option value="all">Manager: all</option>${managers.map(m=> `<option value="${escapeHtml(m)}"${dashFilter.manager === m ? " selected" : ""}>${escapeHtml(m)}</option>`).join("")}</select>` : ""}
+    <select id="dashProject" style="${sel}flex:1 1 150px;"><option value="all">Project: all</option>${base.map(i=> `<option value="${i.p.id}"${dashFilter.project === i.p.id ? " selected" : ""}>${escapeHtml(i.p.name || "Project")}</option>`).join("")}</select>
+    <button type="button" class="btn btn-light" id="dashReset" style="padding:7px 12px;">Reset</button></div>`;
+  const header = `<div style="background:linear-gradient(90deg,#123354,#1C4A7A);color:#fff;border-radius:14px;padding:12px 16px;display:flex;justify-content:space-between;align-items:center;gap:10px;margin-bottom:12px;">
+    <div><div style="font-size:17px;font-weight:700;">Project Dashboard</div><div style="font-size:11px;opacity:.8;">${archived ? "Archived projects" : "Active projects"}</div></div>
+    <div style="text-align:right;font-size:11px;opacity:.9;">${dashLoading ? "Loading..." : (dashData ? "Updated " + new Date(dashData.at).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) : "")}
+      <button type="button" id="dashRefresh" ${dashLoading ? "disabled" : ""} style="margin-left:8px;border:1px solid rgba(255,255,255,.5);background:transparent;color:#fff;border-radius:8px;padding:4px 10px;font-size:12px;cursor:pointer;">&#8635; Refresh</button></div></div>`;
+  if(dashError){ box.innerHTML = header + `<div class="error-text" style="margin-bottom:12px;">${escapeHtml(dashError)}</div>`; bind(); return; }
+  if(!dashData){ box.innerHTML = header + `<div class="hint" style="margin-bottom:12px;">Loading the dashboard numbers...</div>`; bind(); return; }
+  if(!base.length){ box.innerHTML = header + `<div class="hint" style="margin-bottom:12px;">No ${archived ? "archived" : "active"} projects.</div>`; bind(); return; }
+
+  const sumTotal = list.reduce((s, i)=> s + i.total, 0), sumDone = list.reduce((s, i)=> s + i.done, 0);
+  const overall = sumTotal ? Math.round(sumDone / sumTotal * 100) : 0;
+  const cnt = k=> list.filter(i=> i.status === k).length;
+  const awaiting = list.reduce((s, i)=> s + i.awaiting, 0);
+  const remOpen = list.reduce((s, i)=> s + i.rm.open, 0), remImp = list.reduce((s, i)=> s + i.rm.imp, 0);
+  const dated = list.filter(i=> i.elapsed !== null || (i.target && i.status === "delayed"));
+  const tile = (v, l, c)=> `<div style="${card}padding:10px 12px;border-top:4px solid ${c};"><div style="font-size:22px;font-weight:700;color:var(--navy);line-height:1.1;">${v}</div><div class="meta">${l}</div></div>`;
+  const tiles = `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(118px,1fr));gap:10px;margin-bottom:12px;">
+    ${tile(list.length, "Total projects", "#123354")}${tile(cnt("completed"), "Completed", DASH_COL.completed)}
+    ${dated.length ? tile(cnt("ontrack"), "On track", DASH_COL.ontrack) + tile(cnt("atrisk"), "At risk", DASH_COL.atrisk) + tile(cnt("delayed"), "Delayed", DASH_COL.delayed) : tile(cnt("progress"), "In progress", DASH_COL.progress) + tile(cnt("notstarted"), "Not started", DASH_COL.notstarted)}
+    ${tile(awaiting, "Awaiting approval", "#2F5D9E")}${tile(`${remOpen}${remImp ? ` <span style="font-size:13px;color:#B91C1C;">(${remImp}!)</span>` : ""}`, "Open remarks", "#B91C1C")}
+    <div style="${card}padding:10px 12px;border-top:4px solid #1F7A5A;display:flex;align-items:center;gap:10px;">${dashRing([[overall / 100, "#1F7A5A"]], 58, 8, overall + "%")}<div class="meta">Overall progress</div></div></div>`;
+
+  const order = ["completed", "ontrack", "atrisk", "delayed", "progress", "notstarted"];
+  const parts = order.map(k=> [cnt(k) / (list.length || 1), DASH_COL[k]]);
+  const legend = order.filter(k=> cnt(k)).map(k=> `<div style="display:flex;align-items:center;gap:8px;font-size:12px;margin:4px 0;"><span style="width:11px;height:11px;border-radius:3px;background:${DASH_COL[k]};"></span>${DASH_LABEL[k]} &nbsp;<b>${Math.round(cnt(k) / list.length * 100)}%</b></div>`).join("");
+  const statusCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:8px;">Project status overview</div><div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">${dashRing(parts, 112, 16, String(list.length), "Projects")}<div>${legend || `<span class="meta">No projects match.</span>`}</div></div></div>`;
+  const bars = list.slice().sort((a, b)=> b.pct - a.pct).map(i=> {
+    const unit = [i.j.total ? `${i.j.done} / ${i.j.total} jobs` : "", i.nTasks ? `${i.tDone} / ${i.nTasks} tasks` : ""].filter(Boolean).join(" + ") || "nothing yet";
+    return `<div style="margin:9px 0;"><div style="display:flex;justify-content:space-between;gap:8px;font-size:12px;margin-bottom:3px;"><b style="min-width:0;overflow:hidden;text-overflow:ellipsis;">${escapeHtml(i.p.name || "Project")}</b><span class="meta" style="white-space:nowrap;">${unit} &middot; ${i.pct}%</span></div><div style="height:10px;background:#E6EAEE;border-radius:5px;"><div style="width:${i.pct}%;height:100%;background:${i.pct >= 100 ? "#1F7A5A" : "#123354"};border-radius:5px;"></div></div></div>`;
+  }).join("");
+  const progressCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:2px;">Progress by project</div>${bars || `<span class="meta">No projects match.</span>`}</div>`;
+
+  // timeline
+  const today = dashToday();
+  const withDates = list.filter(i=> i.start && i.target && i.target > i.start);
+  let timeline;
+  if(!withDates.length){
+    timeline = `<div class="hint" style="padding:6px 0;">Add a <b>Start date</b> and <b>Target finish</b> to a project (Edit on its card) and its bar appears here, with On track / At risk / Delayed.</div>`;
+  }else{
+    let min = new Date(Math.min(...withDates.map(i=> i.start.getTime()), today.getTime())), max = new Date(Math.max(...withDates.map(i=> i.target.getTime()), today.getTime()));
+    min = new Date(min.getFullYear(), min.getMonth(), 1); max = new Date(max.getFullYear(), max.getMonth() + 1, 1);
+    const span = max - min, pos = d=> Math.max(0, Math.min(100, (d - min) / span * 100));
+    const months = []; for(let m = new Date(min); m < max; m = new Date(m.getFullYear(), m.getMonth() + 1, 1)) months.push(new Date(m));
+    const ticks = months.map(m=> `<span style="position:absolute;left:${pos(m)}%;font-size:10px;color:#647082;">${m.toLocaleDateString("en-GB", { month: "short" })}${m.getMonth() === 0 ? " \u2019" + String(m.getFullYear()).slice(2) : ""}</span>`).join("");
+    const rows = withDates.map(i=> {
+      const l = pos(i.start), w = Math.max(1.5, pos(i.target) - l), c = DASH_COL[i.status];
+      return `<div style="display:flex;align-items:center;gap:8px;margin:8px 0;font-size:11px;"><div style="width:96px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${escapeHtml(i.p.name || "")}">${escapeHtml(i.p.name || "Project")}</div>
+        <div style="flex:1;position:relative;height:14px;background:#F2F5F8;border-radius:7px;"><div style="position:absolute;left:${l}%;width:${w}%;height:100%;background:${c};opacity:.28;border-radius:7px;"></div><div style="position:absolute;left:${l}%;width:${w * Math.min(i.pct, 100) / 100}%;height:100%;background:${c};border-radius:7px;"></div></div></div>`;
+    }).join("");
+    timeline = `<div style="position:relative;height:14px;margin-left:104px;">${ticks}</div><div style="position:relative;">${rows}<div style="position:absolute;top:0;bottom:0;left:calc(104px + (100% - 104px) * ${pos(today) / 100});border-left:2px dashed #123354;opacity:.55;pointer-events:none;"></div></div>
+      <div class="meta" style="margin-top:4px;">Dashed line = today. Bar fill = progress; faint bar = planned period.</div>`;
+  }
+  const timelineCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:6px;">Project timeline</div>${timeline}</div>`;
+
+  // manpower by project
+  const mpList = list.filter(i=> i.mp.total > 0).sort((a, b)=> b.mp.total - a.mp.total);
+  const mpTotal = mpList.reduce((s, i)=> s + i.mp.total, 0);
+  const mpCols = ["#123354", "#2F5D9E", "#7AA6D6", "#C5D6EA", "#9AA6B2"];
+  const mpCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:6px;">Manpower by project <span class="meta" style="color:#8A4A06;">&nbsp;internal</span></div>${mpTotal
+    ? `<div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;">${dashRing(mpList.slice(0, 5).map((i, k)=> [i.mp.total / mpTotal, mpCols[k]]), 104, 15, String(mpTotal), "man-days")}<div>${mpList.slice(0, 5).map((i, k)=> `<div style="display:flex;align-items:center;gap:8px;font-size:12px;margin:4px 0;"><span style="width:11px;height:11px;border-radius:3px;background:${mpCols[k]};"></span>${escapeHtml(i.p.name || "Project")} &nbsp;<b>${Math.round(i.mp.total / mpTotal * 100)}%</b></div>`).join("")}</div></div>`
+    : `<span class="meta">No manpower recorded yet. Add it in a project's Progress Report, Manpower tab.</span>`}</div>`;
+
+  // insights and next actions
+  const ins = [`<b>${overall}%</b> overall progress (${sumDone} of ${sumTotal} jobs and tasks done)`];
+  if(dated.length) ins.push(`<b>${cnt("ontrack") + cnt("completed")}</b> of ${dated.length + cnt("completed")} dated projects are on track or finished`);
+  const awProj = list.filter(i=> i.awaiting > 0).length;
+  if(awaiting) ins.push(`<b>${awaiting}</b> ${awaiting === 1 ? "item waits" : "items wait"} for approval in ${awProj} ${awProj === 1 ? "project" : "projects"}`);
+  if(mpTotal){ const pk = mpList.reduce((b, i)=> i.mp.peak > b.mp.peak ? i : b, mpList[0]); ins.push(`<b>${mpTotal}</b> man-days recorded; most on one day: <b>${pk.mp.peak}</b> people (${escapeHtml(pk.p.name || "")}${pk.mp.peakDate ? ", " + escapeHtml(dashFmt(new Date(pk.mp.peakDate + "T00:00:00"))) : ""})`); }
+  if(remOpen) ins.push(`<b>${remOpen}</b> open ${remOpen === 1 ? "remark" : "remarks"}${remImp ? `, <b>${remImp}</b> marked important` : ""}`);
+  const act = [];
+  const go = (i, text)=> act.push(`<button type="button" class="dash-go" data-pid="${i.p.id}" style="display:block;width:100%;text-align:left;border:0;background:transparent;padding:5px 0;font:inherit;font-size:12.5px;cursor:pointer;">&#9744; ${text}</button>`);
+  list.forEach(i=>{ if(i.awaiting) go(i, `Approve <b>${i.awaiting}</b> waiting in ${escapeHtml(i.p.name || "")}`); });
+  list.forEach(i=>{ if(i.rm.imp) go(i, `Review <b>${i.rm.imp}</b> important ${i.rm.imp === 1 ? "remark" : "remarks"} in ${escapeHtml(i.p.name || "")}`); });
+  list.forEach(i=>{ if(i.status === "delayed") go(i, `${escapeHtml(i.p.name || "")}: target date passed ${Math.round((today - i.target) / 86400000)} days ago, ${i.pct}% done`); });
+  list.forEach(i=>{ if(i.status === "atrisk") go(i, `${escapeHtml(i.p.name || "")}: ${i.pct}% done but ${i.elapsed}% of the time used`); });
+  list.forEach(i=>{ if(i.tOpen) go(i, `${escapeHtml(i.p.name || "")}: ${i.tOpen} ${i.tOpen === 1 ? "task" : "tasks"} still waiting for staff`); });
+  const undated = list.filter(i=> i.status !== "completed" && !(i.start && i.target)).length;
+  if(undated) act.push(`<div class="meta" style="padding:5px 0;">&#9744; Add start and target dates to ${undated} ${undated === 1 ? "project" : "projects"} for the timeline</div>`);
+  const insCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:6px;">Key insights</div><div style="font-size:12.5px;line-height:1.75;">${ins.map(t=> `<div><span style="color:#1F7A5A;">&#10003;</span> ${t}</div>`).join("")}</div></div>`;
+  const actCard = `<div style="${card}"><div style="font-weight:700;margin-bottom:6px;">Next actions</div>${act.length ? act.slice(0, 8).join("") : `<span class="meta">Nothing needs attention.</span>`}</div>`;
+  const grid = `display:grid;grid-template-columns:repeat(auto-fit,minmax(290px,1fr));gap:12px;margin-bottom:12px;`;
+  box.innerHTML = header + filters + tiles + `<div style="${grid}">${statusCard}${progressCard}</div><div style="${grid}">${timelineCard}${mpCard}</div><div style="${grid}">${insCard}${actCard}</div>`;
+  bind();
+
+  function bind(){
+    const on = (id, fn)=>{ const el = document.getElementById(id); if(el) el.addEventListener("change", fn); };
+    on("dashStatus", e=>{ dashFilter.status = e.target.value; renderDashboard(); });
+    on("dashManager", e=>{ dashFilter.manager = e.target.value; renderDashboard(); });
+    on("dashProject", e=>{ dashFilter.project = e.target.value; renderDashboard(); });
+    const rs = document.getElementById("dashReset"); if(rs) rs.addEventListener("click", ()=>{ dashFilter = { status: "all", manager: "all", project: "all" }; renderDashboard(); });
+    const rf = document.getElementById("dashRefresh"); if(rf) rf.addEventListener("click", ()=> dashLoad(true));
+    box.querySelectorAll(".dash-go").forEach(b=> b.addEventListener("click", ()=>{
+      const info = base.find(i=> i.p.id === b.getAttribute("data-pid")); if(!info) return;
+      if(info.j.total > 0) openProgressReport(info.p.id, info.p.name || "Project"); else openProject(info.p.id);
+    }));
+  }
+}
+
 import {
   getAuth, signInWithEmailAndPassword, onAuthStateChanged, signOut,
   GoogleAuthProvider, signInWithPopup, EmailAuthProvider, linkWithCredential, updatePassword
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-auth.js";
 import {
-  getFirestore, collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, setDoc, onSnapshot, query, orderBy, where, serverTimestamp, Timestamp, arrayUnion, writeBatch
+  getFirestore, collection, addDoc, updateDoc, deleteDoc, doc, getDoc, getDocs, getCountFromServer, setDoc, onSnapshot, query, orderBy, where, serverTimestamp, Timestamp, arrayUnion, writeBatch
 } from "https://www.gstatic.com/firebasejs/10.13.0/firebase-firestore.js";
 
 // ---------- CONFIG ----------
@@ -1707,6 +1917,7 @@ document.querySelectorAll("#mainTabs .tab-btn").forEach(btn=>{
   btn.addEventListener("click", ()=>{
     activeTab = btn.getAttribute("data-tab");
     startListenersForActiveTab();
+    if(activeTab === "projects") dashLoad(false);
     applyMainTabView();
     if(TAB_LOG_LABELS[activeTab]) logStaffAction(TAB_LOG_LABELS[activeTab]);
   });
@@ -4966,6 +5177,10 @@ function renderProjectTasksAssignedBanner(){
 }
 
 function renderProjectList(){
+  if(dashCanSee()){
+    if(allProjects.length && !dashLoading && (!dashData || visibleProjects().some(p=> !dashData.jobs.has(p.id)))) dashLoad(true);
+    renderDashboard();
+  }else{ const dbox = $("projectDashboard"); if(dbox) dbox.innerHTML = ""; }
   renderTaskNotificationsBanner();
   renderProgressApprovalBanner();
   renderProgressAssignedBanner();
@@ -5524,6 +5739,7 @@ function openEditProject(id){
   if(!p) return;
   editingProjectId=id;
   $("editProjectNameInput").value=p.name||"";
+  $("editProjectStartInput").value=p.startDate||""; $("editProjectTargetInput").value=p.targetDate||""; $("editProjectManagerInput").value=p.manager||"";
   $("editProjectError").textContent="";
   showModal("editProjectModal");
 }
@@ -5533,10 +5749,12 @@ $("saveEditProjectBtn").addEventListener("click",async()=>{
   const name=$("editProjectNameInput").value.trim();
   $("editProjectError").textContent="";
   if(!name){ $("editProjectError").textContent="Project name is required."; return; }
+  const eStart=$("editProjectStartInput").value||null, eTarget=$("editProjectTargetInput").value||null;
+  if(eStart && eTarget && eTarget<=eStart){ $("editProjectError").textContent="Target finish must be after the start date."; return; }
   $("saveEditProjectBtn").disabled=true;
   try{
     await updateDoc(doc(db,"projects",editingProjectId),{
-      name,
+      name, startDate:eStart, targetDate:eTarget, manager:$("editProjectManagerInput").value.trim()||null,
       updatedBy:currentUser.email||null,
       updatedAt:serverTimestamp()
     });
@@ -5715,15 +5933,17 @@ document.querySelectorAll('#projectArchiveChips [data-archive-view]').forEach(ch
   });
 });
 $("newProjectBtn").addEventListener("click",()=>{
-  $("projectNameInput").value=""; $("projectError").textContent=""; showModal("newProjectModal");
+  $("projectNameInput").value=""; $("projectStartInput").value=""; $("projectTargetInput").value=""; $("projectManagerInput").value=""; $("projectError").textContent=""; showModal("newProjectModal");
 });
 
 $("saveProjectBtn").addEventListener("click",async()=>{
   if(!currentUser) return;
   const name=$("projectNameInput").value.trim(); $("projectError").textContent="";
   if(!name){$("projectError").textContent="Project name is required.";return;}
+  const nStart=$("projectStartInput").value||null, nTarget=$("projectTargetInput").value||null;
+  if(nStart && nTarget && nTarget<=nStart){$("projectError").textContent="Target finish must be after the start date.";return;}
   $("saveProjectBtn").disabled=true;
-  try{await addDoc(collection(db,"projects"),{name,status:"active",archived:false,createdBy:currentUser.email||null,createdByUid:currentUser.uid,createdAt:serverTimestamp()});hideModal("newProjectModal");}
+  try{await addDoc(collection(db,"projects"),{name,startDate:nStart,targetDate:nTarget,manager:$("projectManagerInput").value.trim()||null,status:"active",archived:false,createdBy:currentUser.email||null,createdByUid:currentUser.uid,createdAt:serverTimestamp()});hideModal("newProjectModal");}
   catch(err){console.error(err);$("projectError").textContent = isAdmin ? "Could not save project. Check your connection and try again." : "Could not save project. Your verification may have expired — verify your email again and retry.";}
   $("saveProjectBtn").disabled=false;
 });
