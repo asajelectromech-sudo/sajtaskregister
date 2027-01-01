@@ -877,6 +877,7 @@
       <button class="chip" data-pr-tab="report">Job Status</button>
       <button class="chip" data-pr-tab="notif">Notifications<span id="prNotifTabBadge"></span></button>
       <button class="chip" data-pr-tab="manpower" id="prManpowerTabBtn" style="display:none;">Manpower</button>
+      <button class="chip" data-pr-tab="daily" id="prDailyTabBtn" style="display:none;">Daily Report</button>
     </div>
     <div class="toolbar" id="prCustomizeRow" style="display:none;">
       <button class="btn btn-navy" id="prCustomizeBtn" style="width:100%;">Customize (admin)</button>
@@ -886,6 +887,7 @@
     <div id="prReportView" style="display:none;"></div>
     <div id="prNotifView" style="display:none;"></div>
     <div id="prManpowerView" style="display:none;"></div>
+    <div id="prDailyView" style="display:none;"></div>
   </div>
 </div>
 
@@ -7008,6 +7010,7 @@ function prScheduleRender(){
     if(prActiveTab === "report") renderPrReportView();
     else if(prActiveTab === "notif") renderPrNotifView();
     else if(prActiveTab === "manpower"){ if(!prMpForm) renderPrManpowerView(); }
+    else if(prActiveTab === "daily"){ if(!document.activeElement || !document.activeElement.closest || !document.activeElement.closest("#prDailyView")) renderPrDailyView(); }
     else if(prFillMode === "overview") prRenderOverview();
     else renderPrJobsChecklist();
     if(prJobsEditorPath) prOpenJobsEditor(prJobsEditorPath);
@@ -7060,6 +7063,7 @@ function openProgressReport(projectId, projectName){
   $("prTitle").textContent = `Progress Report — ${prCurrentProjectName}`;
   $("prCustomizeRow").style.display = isAdmin ? "flex" : "none";
   $("prManpowerTabBtn").style.display = prCanManpower() ? "" : "none";
+  $("prDailyTabBtn").style.display = prCanDailyNotes() ? "" : "none";
   prSelectedPath = [];
   prExpandedJobId = null;
   prJobDrafts = {};
@@ -7090,6 +7094,7 @@ function prCleanupListeners(){
   prSelMode = false; prSelPaths = new Set(); try{ prSelBarUpdate(); }catch(e){}
   if(prRemarksUnsub){ prRemarksUnsub(); prRemarksUnsub = null; }
   if(prManpowerUnsub){ prManpowerUnsub(); prManpowerUnsub = null; }
+  if(prDailyUnsub){ prDailyUnsub(); prDailyUnsub = null; }
   if(prMsgUnsub){ prMsgUnsub(); prMsgUnsub = null; }
   if(prTreeListenerUnsub){ prTreeListenerUnsub(); prTreeListenerUnsub = null; }
   if(prJobsListenerUnsub){ prJobsListenerUnsub(); prJobsListenerUnsub = null; }
@@ -7115,6 +7120,16 @@ function startPrListeners(){
       prManpower = m;
       if(prActiveTab === "manpower"){ if(prMpForm) prMpCapture(); renderPrManpowerView(); }   // keep what is being typed
     }, err=> console.error("progressManpower listener:", err));
+  }
+  prDaily = new Map(); prDlyDraft = null; prDlyDate = "";
+  if(prActiveTab === "daily" && !prCanDailyNotes()) prSetActiveTab("fill");
+  if(prCanDailyNotes()){
+    prDailyUnsub = onSnapshot(query(collection(db, "progressDaily"), where("projectId", "==", prCurrentProjectId)), snap=>{
+      const m = new Map();
+      snap.docs.forEach(d=>{ const x = d.data(); if(x.date) m.set(x.date, { weather: String(x.weather || ""), issues: String(x.issues || ""), plan: String(x.plan || ""), by: x.updatedBy || "", at: x.updatedAt || null }); });
+      prDaily = m;
+      if(prActiveTab === "daily" && !(document.activeElement && document.activeElement.closest && document.activeElement.closest("#prDailyView"))) renderPrDailyView();
+    }, err=> console.error("progressDaily listener:", err));
   }
   prMgmtMessage = { text: "", by: "", at: null };
   prLoadT0 = performance.now(); prLoadInfo = null; prTreeSecs = null; prLastDrawMs = null;
@@ -7232,11 +7247,13 @@ function prSetActiveTab(tab){
   $("prReportView").style.display = tab==="report" ? "block" : "none";
   $("prNotifView").style.display = tab==="notif" ? "block" : "none";
   $("prManpowerView").style.display = tab==="manpower" ? "block" : "none";
+  $("prDailyView").style.display = tab==="daily" ? "block" : "none";
   prRenderMsgBox();
   prSelBarUpdate();
   if(tab==="report") renderPrReportView();
   if(tab==="notif") renderPrNotifView();
   if(tab==="manpower") renderPrManpowerView();
+  if(tab==="daily") renderPrDailyView();
   if(tab==="fill"){ if(prFillMode==="overview") renderPrFillView(); else renderPrJobsChecklist(); }
 }
 $("prTabs").querySelectorAll(".chip").forEach(chip=>{
@@ -7258,6 +7275,245 @@ function prGoBackToTracker(){
   if(top && top.fromReport && prMobileHistory.length > 1){ history.back(); return; }   // same as the phone back button
   prSetActiveTab("report");
   prRestoreReportReturn();
+}
+
+// ---------- DAILY REPORT (Progress Report tab "Daily Report") ----------
+// A one-page report for a project and a date. Work done, counts, progress, remarks and (internal)
+// manpower are gathered from what is already stored; only weather, issues and tomorrow's plan are
+// typed. Those notes are saved per project and per day in "progressDaily". The admin and admin-approved
+// staff can also preview, download the PDF and copy a text summary. The admin can switch on
+// "Let staff write daily notes" for a project, which lets ordinary signed-in staff type the notes only.
+let prDaily = new Map();       // "YYYY-MM-DD" -> { weather, issues, plan, by, at }
+let prDailyUnsub = null;
+let prDlyDate = "", prDlyClient = true, prDlyPhotos = false, prDlyDraft = null;
+function prDlyProject(){ return (typeof allProjects !== "undefined" ? allProjects : []).find(p=> p.id === prCurrentProjectId) || null; }
+function prCanDaily(){ return !!(isAdmin || isAuthorizedStaffVerified); }
+function prCanDailyNotes(){ const p = prDlyProject(); return prCanDaily() || !!(p && p.staffDailyNotes); }
+function prDlyToday(){ return new Date().toISOString().slice(0, 10); }
+function prDlyDocId(date){ return `${prCurrentProjectId}__${date}`; }
+function prDlyLabel(date){ try{ return new Date(date + "T00:00:00").toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "short", year: "numeric" }); }catch(e){ return date; } }
+function prDlyIso(ts){ return (ts && typeof ts.toDate === "function") ? ts.toDate().toISOString().slice(0, 10) : ""; }
+
+function prDlyBuild(date){
+  const flat = prFlattenTree();
+  const ord = new Map(flat.map((u, i)=> [u.unitPath, i])), labelOf = new Map(flat.map(u=> [u.unitPath, u.label]));
+  const byOrder = (a, b)=> (ord.get(a.path) ?? 1e9) - (ord.get(b.path) ?? 1e9);
+  const completed = [], submitted = [], progress = [], photos = [];
+  prJobs.forEach(j=>{
+    const logs = j.logs || [];
+    const compLog = logs.slice().reverse().find(l=> (l.completion || l.adminClosed) && !l.rejected);
+    let cDate = compLog ? String(compLog.date || "") : "";
+    if(!cDate && j.status === "done") cDate = prDlyIso(j.completedAt);
+    const item = { path: j.unitPath, unit: j.unitLabel || "", job: j.jobLabel || "" };
+    if(j.status === "done" && cDate === date){
+      completed.push({ ...item, staff: (compLog && !compLog.adminClosed) ? String(compLog.staffName || "") : (compLog ? "" : String(j.completedStaff || "")) });
+    }else if(j.status === "submitted" && cDate === date){
+      submitted.push({ ...item, staff: compLog ? String(compLog.staffName || "") : "" });
+    }else{
+      const today = logs.filter(l=> String(l.date || "") === date && !l.completion && !l.adminClosed && !l.approved && !l.rejected);
+      if(today.length) progress.push({ ...item, staff: Array.from(new Set(today.map(l=> String(l.staffName || "").trim()).filter(Boolean))).join(", ") });
+    }
+    logs.forEach(l=>{ if(l.photo && String(l.date || "") === date && photos.length < 8) photos.push({ unit: j.unitLabel || "", job: j.jobLabel || "", src: l.photo }); });
+  });
+  [completed, submitted, progress].forEach(a=> a.sort(byOrder));
+  const total = prJobs.length, done = prJobs.filter(j=> j.status === "done").length;
+  const tops = new Map();
+  prJobs.forEach(j=>{ const k = String(j.unitLabel || "").split(" / ")[0] || "(no item)"; const o = tops.get(k) || { done: 0, total: 0 }; o.total++; if(j.status === "done") o.done++; tops.set(k, o); });
+  const remarksToday = [], importantOpen = [];
+  prRemarks.forEach((r, p)=>{
+    if(!r || !String(r.text || "").trim() || !labelOf.has(p)) return;
+    if(prDlyIso(r.at) === date) remarksToday.push({ path: p, label: labelOf.get(p), text: r.text });
+    if(r.important) importantOpen.push({ path: p, label: labelOf.get(p), text: r.text });
+  });
+  remarksToday.sort(byOrder); importantOpen.sort(byOrder);
+  const n = prDaily.get(date) || { weather: "", issues: "", plan: "" };
+  return { date, project: prCurrentProjectName, completed, submitted, progress, photos, total, done, pct: total ? Math.round(done / total * 100) : 0,
+    tops: Array.from(tops.entries()), remarksToday, importantOpen, notes: n, manpower: prManpower.get(date) || null };
+}
+
+function prDlyText(d, client){
+  const short = s=> String(s).split(" / ").slice(-2).join(" / ");
+  const L = [`*${d.project}*`, `Daily report - ${prDlyLabel(d.date)}`, ""];
+  L.push(`Completed today: ${d.completed.length} job(s)`);
+  d.completed.slice(0, 15).forEach(i=> L.push(`- ${short(i.unit)}: ${i.job}${(!client && i.staff) ? " (" + i.staff + ")" : ""}`));
+  if(d.completed.length > 15) L.push(`- ... and ${d.completed.length - 15} more`);
+  if(d.submitted.length) L.push(`Submitted for approval: ${d.submitted.length}`);
+  L.push(`Progress saved on: ${d.progress.length} job(s)`);
+  L.push("", `Overall: ${d.pct}% (${d.done} of ${d.total} jobs done)`);
+  if(!client && d.manpower) L.push(`Manpower today: ${d.manpower.total}`);
+  const n = d.notes;
+  if(String(n.weather || "").trim()) L.push("", `Weather: ${n.weather.trim()}`);
+  if(String(n.issues || "").trim()) L.push("", `Issues: ${n.issues.trim()}`);
+  d.remarksToday.slice(0, 6).forEach(r=> L.push(`- ${short(r.label)}: ${r.text}`));
+  if(String(n.plan || "").trim()) L.push("", `Plan for tomorrow: ${n.plan.trim()}`);
+  return L.join("\n");
+}
+
+async function prDlySaveNotes(){
+  const g = id=> document.getElementById(id), msg = g("prDlyNoteMsg");
+  const weather = g("prDlyWeather").value.trim().slice(0, 120), issues = g("prDlyIssues").value.trim().slice(0, 1000), plan = g("prDlyPlan").value.trim().slice(0, 1000);
+  const btn = g("prDlySaveBtn"); btn.disabled = true; msg.textContent = "";
+  try{
+    await setDoc(doc(db, "progressDaily", prDlyDocId(prDlyDate)), {
+      projectId: prCurrentProjectId, date: prDlyDate, weather, issues, plan,
+      updatedBy: currentUser ? (currentUser.email || null) : null, updatedAt: serverTimestamp()
+    });
+    prDlyDraft = null; msg.textContent = "Saved";
+  }catch(e){ console.error(e); msg.textContent = "Could not save. Check your connection and try again."; }
+  btn.disabled = false;
+}
+
+function renderPrDailyView(){
+  const box = $("prDailyView"); if(!box) return;
+  if(!prCanDailyNotes()){ box.innerHTML = `<div class="hint" style="padding:12px 0;">The daily report is only for the admin and admin-approved staff.</div>`; return; }
+  if(!prDlyDate) prDlyDate = prDlyToday();
+  const full = prCanDaily(), proj = prDlyProject();
+  const inp = "padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;font-size:14px;width:100%;";
+  const n = prDlyDraft || prDaily.get(prDlyDate) || { weather: "", issues: "", plan: "" };
+  let html = `<div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:6px 0 10px;"><span class="meta">Date</span><input type="date" id="prDlyDateInput" value="${prDlyDate}" style="padding:8px;border:1px solid var(--border);border-radius:8px;font-family:inherit;font-size:14px;" /></div>
+    <div class="card" style="margin-bottom:10px;border-left:4px solid var(--navy);"><div class="card-body">
+      <div class="section-label" style="margin:0 0 8px;">Notes for ${escapeHtml(prDlyLabel(prDlyDate))}</div>
+      <div class="meta" style="margin-bottom:3px;">WEATHER / SITE CONDITIONS</div><input type="text" id="prDlyWeather" maxlength="120" value="${escapeHtml(n.weather)}" placeholder="e.g. Clear, 28 C" style="${inp}margin-bottom:8px;" />
+      <div class="meta" style="margin-bottom:3px;">ISSUES / DELAYS</div><textarea id="prDlyIssues" rows="2" maxlength="1000" placeholder="e.g. PVC boxes out of stock, expected 28 Dec" style="${inp}margin-bottom:8px;">${escapeHtml(n.issues)}</textarea>
+      <div class="meta" style="margin-bottom:3px;">PLAN FOR TOMORROW</div><textarea id="prDlyPlan" rows="2" maxlength="1000" placeholder="e.g. Continue unit fixing GF rooms 7-10" style="${inp}margin-bottom:8px;">${escapeHtml(n.plan)}</textarea>
+      <div style="display:flex;gap:8px;align-items:center;"><button type="button" class="btn btn-navy" id="prDlySaveBtn" style="padding:7px 16px;">Save notes</button><span class="meta" id="prDlyNoteMsg"></span></div>
+    </div></div>`;
+  if(isAdmin && proj){
+    html += `<label style="display:flex;gap:10px;align-items:flex-start;margin:0 2px 12px;font-size:13px;cursor:pointer;"><input type="checkbox" id="prDlyStaffSwitch" ${proj.staffDailyNotes ? "checked" : ""} style="width:19px;height:19px;flex-shrink:0;margin-top:1px;" /><span><b>Let staff write daily notes for this project</b><br><span class="hint" style="font-size:11.5px;">Any signed-in staff member can then type the three notes above. They still cannot see the report, the PDF or manpower. Switch it off when you do not need it.</span></span></label>`;
+  }
+  if(!full){ box.innerHTML = html + `<div class="hint">Your notes go into the project's daily report.</div>`; prDlyBind(box); return; }
+  const d = prDlyBuild(prDlyDate), client = prDlyClient;
+  const ic = s=> s === "c" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;background:#1F7A5A;color:#fff;font-size:9px;align-items:center;justify-content:center;font-weight:700;flex-shrink:0;">&#10003;</span>`
+    : s === "s" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;border:2px solid #2F5D9E;box-sizing:border-box;align-items:center;justify-content:center;flex-shrink:0;"><span style="width:4px;height:4px;border-radius:50%;background:#2F5D9E;"></span></span>`
+    : `<span style="display:inline-block;width:14px;height:14px;border-radius:50%;border:2px solid #B45309;box-sizing:border-box;background:linear-gradient(90deg,#B45309 50%,#fff 50%);flex-shrink:0;"></span>`;
+  const row = (i, s, t)=> `<div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #e6eaee;font-size:12px;">${ic(s)}<div style="flex:1;min-width:0;"><b>${escapeHtml(String(i.unit).split(" / ").slice(-2).join(" / "))}</b> &middot; ${escapeHtml(i.job)}${(!client && i.staff) ? ` <span class="meta">(${escapeHtml(i.staff)})</span>` : ""}</div><span class="meta">${t}</span></div>`;
+  const work = d.completed.map(i=> row(i, "c", "Completed")).join("") + d.submitted.map(i=> row(i, "s", "Awaiting approval")).join("") + d.progress.map(i=> row(i, "p", "Progress saved")).join("");
+  const tile = (v, l, c)=> `<div style="flex:1;min-width:84px;border:1px solid var(--border);border-top:4px solid ${c};border-radius:8px;padding:7px 9px;"><div style="font-size:19px;font-weight:700;">${v}</div><div class="meta">${l}</div></div>`;
+  html += `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
+      <label style="font-size:13px;cursor:pointer;"><input type="checkbox" id="prDlyClientChk" ${client ? "checked" : ""} /> Client copy <span class="meta">(hides manpower and staff names)</span></label>
+      <label style="font-size:13px;cursor:pointer;"><input type="checkbox" id="prDlyPhotosChk" ${prDlyPhotos ? "checked" : ""} /> Include photos</label></div>
+    <div class="card"><div class="card-body">
+      <div style="font-size:11px;font-weight:700;letter-spacing:.06em;color:#647082;">DAILY REPORT PREVIEW</div>
+      <div style="font-size:17px;font-weight:700;color:var(--navy);">${escapeHtml(d.project)}</div><div class="meta" style="margin-bottom:10px;">${escapeHtml(prDlyLabel(d.date))}</div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">${tile(d.completed.length, "Completed today", "#1F7A5A")}${tile(d.progress.length, "Progress saved", "#B45309")}${tile(d.done, "Done to date", "#123354")}${tile(d.pct + "%", "Project complete", "#6B7885")}</div>
+      <div class="section-label" style="margin:6px 0 2px;">Work done today</div>${work || `<div class="hint" style="padding:6px 0;">Nothing was completed or saved on this date.</div>`}
+      <div class="section-label" style="margin:12px 0 4px;">Progress to date</div>${d.tops.map(([k, o])=> `<div style="display:flex;gap:8px;align-items:center;font-size:12px;margin:4px 0;"><div style="width:35%;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(k)}</div><div style="flex:1;height:9px;background:#E6EAEE;border-radius:5px;"><div style="width:${o.total ? Math.round(o.done / o.total * 100) : 0}%;height:100%;background:#1F7A5A;border-radius:5px;"></div></div><span class="meta" style="width:78px;text-align:right;">${o.done}/${o.total}</span></div>`).join("")}
+      ${(n.issues || d.remarksToday.length || d.importantOpen.length) ? `<div style="margin-top:12px;background:#fff4e5;border:1px solid #e0a458;border-left:5px solid #b45309;border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.5;"><b style="color:#8a4a06;">Remarks and issues</b>${n.issues ? `<div>${escapeHtml(n.issues)}</div>` : ""}${d.remarksToday.map(r=> `<div>&bull; ${escapeHtml(String(r.label).split(" / ").slice(-2).join(" / "))}: ${escapeHtml(r.text)}</div>`).join("")}${d.importantOpen.filter(r=> !d.remarksToday.some(x=> x.path === r.path)).map(r=> `<div style="color:#b91c1c;">! ${escapeHtml(String(r.label).split(" / ").slice(-2).join(" / "))}: ${escapeHtml(r.text)}</div>`).join("")}</div>` : ""}
+      ${n.plan ? `<div style="margin-top:8px;border:1px solid var(--border);border-radius:8px;padding:8px 11px;font-size:12px;"><b style="color:var(--navy);">Plan for tomorrow</b><div>${escapeHtml(n.plan)}</div></div>` : ""}
+      ${n.weather ? `<div class="meta" style="margin-top:8px;">Weather / site: ${escapeHtml(n.weather)}</div>` : ""}
+      ${(!client && d.manpower) ? `<div style="margin-top:8px;font-size:12px;color:#8a4a06;background:#fbfbf4;border:1px dashed #9aa6b2;border-radius:8px;padding:7px 11px;"><b>Manpower today: ${d.manpower.total}</b> (internal)</div>` : ""}
+      ${(prDlyPhotos && d.photos.length) ? `<div class="section-label" style="margin:12px 0 4px;">Photos of the day</div><div style="display:flex;gap:6px;flex-wrap:wrap;">${d.photos.slice(0, 6).map(p=> `<img src="${p.src}" alt="" style="width:92px;height:68px;object-fit:cover;border-radius:6px;" />`).join("")}</div>` : ""}
+    </div></div>
+    <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap;"><button type="button" class="btn btn-navy" id="prDlyPdfBtn" style="flex:1;">Download PDF</button><button type="button" class="btn btn-light" id="prDlyCopyBtn" style="flex:1;">Copy summary text</button></div><div class="meta" id="prDlyCopyMsg" style="margin-top:4px;"></div>`;
+  box.innerHTML = html; prDlyBind(box);
+}
+
+function prDlyBind(box){
+  const on = (id, ev, fn)=>{ const el = document.getElementById(id); if(el) el.addEventListener(ev, fn); };
+  const keep = ()=>{ const w = document.getElementById("prDlyWeather"); if(w) prDlyDraft = { weather: w.value, issues: $("prDlyIssues").value, plan: $("prDlyPlan").value }; };
+  ["prDlyWeather", "prDlyIssues", "prDlyPlan"].forEach(id=> on(id, "input", keep));
+  on("prDlyDateInput", "change", ()=>{ prDlyDate = $("prDlyDateInput").value || prDlyToday(); prDlyDraft = null; renderPrDailyView(); });
+  on("prDlySaveBtn", "click", prDlySaveNotes);
+  on("prDlyStaffSwitch", "change", async ()=>{
+    const el = $("prDlyStaffSwitch");
+    try{ await updateDoc(doc(db, "projects", prCurrentProjectId), { staffDailyNotes: el.checked }); }
+    catch(e){ console.error(e); el.checked = !el.checked; alert("Could not change this setting. Check your connection and try again."); }
+  });
+  on("prDlyClientChk", "change", ()=>{ keep(); prDlyClient = $("prDlyClientChk").checked; renderPrDailyView(); });
+  on("prDlyPhotosChk", "change", ()=>{ keep(); prDlyPhotos = $("prDlyPhotosChk").checked; renderPrDailyView(); });
+  on("prDlyCopyBtn", "click", async ()=>{
+    const text = prDlyText(prDlyBuild(prDlyDate), prDlyClient), msg = $("prDlyCopyMsg");
+    try{ await navigator.clipboard.writeText(text); msg.textContent = "Copied - paste it into WhatsApp."; }
+    catch(e){ const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); try{ document.execCommand("copy"); msg.textContent = "Copied - paste it into WhatsApp."; }catch(e2){ msg.textContent = "Could not copy automatically."; } ta.remove(); }
+  });
+  on("prDlyPdfBtn", "click", prDlyDownloadPdf);
+}
+
+async function prDlyDownloadPdf(){
+  if(!(await jsPdfReady())) return;
+  const d = prDlyBuild(prDlyDate), client = prDlyClient;
+  const photoMap = (prDlyPhotos && d.photos.length) ? await prPreparePdfPhotos([{ logs: d.photos.map(p=> ({ photo: p.src })) }]) : new Map();
+  const { jsPDF } = window.jspdf, pdf = new jsPDF({ unit: "pt", format: "a4" });
+  prPdfDailyReport(pdf, d, { client, photoMap, generated: new Date().toLocaleString("en-GB") });
+  pdf.save(`SAJ_Daily_Report_${sanitizeForFilename(prCurrentProjectName)}_${d.date}.pdf`);
+}
+
+function prPdfDailyReport(pdf, d, o){
+  const M = 40, W = 515, NAVY = "#1B3A5C", INK = "#0F1F2E", GREY = "#4A5A6A", LINE = "#D5DCE3";
+  const trunc = (s, w)=>{ const a = pdf.splitTextToSize(String(s == null ? "" : s), w); return a.length > 1 ? a[0].replace(/\s+$/, "") + "..." : (a[0] || ""); };
+  const short = s=> String(s).split(" / ").slice(-2).join(" / ");
+  let pageNo = 1, y;
+  function head(){
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text("SAJ PROJECT DAILY REPORT", M, 42);
+    pdf.setFontSize(17); pdf.setTextColor(INK); pdf.text(trunc(d.project, 330), M, 62);
+    pdf.setFontSize(12); pdf.text(prDlyLabel(d.date), M + W, 56, { align: "right" });
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text("Generated " + o.generated, M + W, 69, { align: "right" });
+    pdf.setDrawColor(NAVY); pdf.setLineWidth(2); pdf.line(M, 76, M + W, 76); pdf.setLineWidth(0.5); pdf.setDrawColor(LINE);
+    return 94;
+  }
+  function need(h){ if(y + h > 790){ pdf.addPage(); pageNo++; y = head(); } }
+  function title(t){ need(26); pdf.setFont(undefined, "bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text(t, M, y); y += 14; pdf.setTextColor(INK); }
+  function sym(cx, cy, s){
+    if(s === "c"){ pdf.setFillColor("#1F7A5A"); pdf.circle(cx, cy, 4.3, "F"); pdf.setDrawColor("#FFFFFF"); pdf.setLineWidth(1.1); pdf.line(cx - 2.1, cy + 0.1, cx - 0.5, cy + 1.7); pdf.line(cx - 0.5, cy + 1.7, cx + 2.3, cy - 1.7); }
+    else if(s === "s"){ pdf.setDrawColor("#2F5D9E"); pdf.setLineWidth(1.1); pdf.circle(cx, cy, 3.8, "S"); pdf.setFillColor("#2F5D9E"); pdf.circle(cx, cy, 1.5, "F"); }
+    else{
+      const pts = []; for(let a = 90; a <= 270; a += 15){ const r = a * Math.PI / 180; pts.push([cx + 3.7 * Math.cos(r), cy - 3.7 * Math.sin(r)]); }
+      const rel = []; for(let i = 1; i < pts.length; i++) rel.push([pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]]);
+      pdf.setFillColor("#B45309"); pdf.lines(rel, pts[0][0], pts[0][1], [1, 1], "F", true); pdf.setDrawColor("#B45309"); pdf.setLineWidth(1); pdf.circle(cx, cy, 3.8, "S");
+    }
+    pdf.setLineWidth(0.5); pdf.setDrawColor(LINE);
+  }
+  y = head();
+  const tiles = [[d.completed.length, "Completed today", "#1F7A5A"], [d.progress.length, "Progress saved", "#B45309"], [d.done, "Done to date", "#123354"], [d.pct + "%", "Project complete", "#6B7885"]];
+  const tw = (W - 3 * 8) / 4;
+  tiles.forEach((t, i)=>{ const x = M + i * (tw + 8); pdf.setDrawColor(LINE); pdf.rect(x, y, tw, 46); pdf.setFillColor(t[2]); pdf.rect(x, y, tw, 3, "F");
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(17); pdf.setTextColor(INK); pdf.text(String(t[0]), x + 8, y + 26); pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text(t[1], x + 8, y + 38); });
+  y += 62;
+  title("Work done today");
+  const rows = [...d.completed.map(i=> [i, "c", "Completed"]), ...d.submitted.map(i=> [i, "s", "Awaiting approval"]), ...d.progress.map(i=> [i, "p", "Progress saved"])];
+  if(!rows.length){ pdf.setFont(undefined, "normal"); pdf.setFontSize(9); pdf.setTextColor(GREY); pdf.text("Nothing was completed or saved on this date.", M, y + 4); y += 18; }
+  rows.forEach(([i, s, t])=>{
+    need(18); pdf.setDrawColor(LINE); pdf.line(M, y - 4, M + W, y - 4); sym(M + 6, y + 4, s);
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(trunc(short(i.unit), 230), M + 18, y + 7);
+    pdf.setFont(undefined, "normal"); pdf.text(trunc(i.job + ((!o.client && i.staff) ? "  (" + i.staff + ")" : ""), 190), M + 256, y + 7);
+    pdf.setTextColor(GREY); pdf.text(t, M + W, y + 7, { align: "right" }); pdf.setTextColor(INK); y += 16;
+  });
+  y += 10; title("Progress to date");
+  d.tops.slice(0, 14).forEach(([k, v])=>{
+    need(18); const p = v.total ? v.done / v.total : 0;
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(trunc(k, 170), M, y + 8);
+    pdf.setFillColor("#E6EAEE"); pdf.rect(M + 180, y, 250, 10, "F"); if(p > 0){ pdf.setFillColor("#1F7A5A"); pdf.rect(M + 180, y, Math.max(1.5, 250 * p), 10, "F"); }
+    pdf.setFont(undefined, "normal"); pdf.setTextColor(GREY); pdf.text(`${v.done} / ${v.total}  ${Math.round(p * 100)}%`, M + W, y + 8, { align: "right" }); y += 16;
+  });
+  y += 10;
+  const n = d.notes, issueLines = [];
+  if(String(n.issues || "").trim()) issueLines.push(...pdf.splitTextToSize(n.issues.trim(), W - 28));
+  d.remarksToday.forEach(r=> issueLines.push(...pdf.splitTextToSize("- " + short(r.label) + ": " + r.text, W - 28)));
+  d.importantOpen.filter(r=> !d.remarksToday.some(x=> x.path === r.path)).forEach(r=> issueLines.push(...pdf.splitTextToSize("! " + short(r.label) + ": " + r.text, W - 28)));
+  if(issueLines.length){
+    const lines = issueLines.slice(0, 18), h = 30 + lines.length * 10.5; need(h + 6);
+    pdf.setFillColor("#FFF4E5"); pdf.setDrawColor("#E0A458"); pdf.rect(M, y, W, h, "FD"); pdf.setFillColor("#B45309"); pdf.rect(M, y, 4, h, "F");
+    pdf.setFont(undefined, "bold"); pdf.setFontSize(10); pdf.setTextColor("#8A4A06"); pdf.text("Remarks and issues", M + 14, y + 17);
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(lines, M + 14, y + 31); y += h + 10; pdf.setDrawColor(LINE);
+  }
+  if(String(n.plan || "").trim()){
+    const lines = pdf.splitTextToSize(n.plan.trim(), W - 24).slice(0, 10), h = 28 + lines.length * 10.5; need(h + 6);
+    pdf.setDrawColor(LINE); pdf.rect(M, y, W, h); pdf.setFont(undefined, "bold"); pdf.setFontSize(10); pdf.setTextColor(NAVY); pdf.text("Plan for tomorrow", M + 10, y + 16);
+    pdf.setFont(undefined, "normal"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(lines, M + 10, y + 29); y += h + 10;
+  }
+  if(String(n.weather || "").trim()){ need(18); pdf.setFont(undefined, "bold"); pdf.setFontSize(9); pdf.setTextColor(NAVY); pdf.text("Weather / site conditions:", M, y + 8); pdf.setFont(undefined, "normal"); pdf.setTextColor(INK); pdf.text(trunc(n.weather.trim(), 330), M + 130, y + 8); y += 18; }
+  if(!o.client && d.manpower){ need(24); pdf.setFillColor("#FBFBF4"); pdf.setDrawColor("#9AA6B2"); pdf.rect(M, y, W, 18, "FD"); pdf.setFont(undefined, "bold"); pdf.setFontSize(9); pdf.setTextColor("#8A4A06"); pdf.text(`Manpower today: ${d.manpower.total}   (internal copy only)`, M + 8, y + 12); y += 28; pdf.setDrawColor(LINE); }
+  const ph = o.photoMap ? d.photos.filter(p=> o.photoMap.get(p.src)).slice(0, 6) : [];
+  if(ph.length){
+    y += 4; title("Photos of the day"); need(90);
+    ph.forEach((p, i)=>{ const pp = o.photoMap.get(p.src), bw = 118, bh = 84, x = M + i * (bw + 8); if(i === 3){ y += bh + 10; need(bh + 8); }
+      const col = i % 3, xx = M + col * (bw + 8), sc = Math.min(bw / pp.w, bh / pp.h);
+      try{ pdf.addImage(pp.url, "JPEG", xx, y, pp.w * sc, pp.h * sc); }catch(e){} });
+    y += 96;
+  }
+  need(50); y = Math.max(y + 12, 760);
+  pdf.setDrawColor(GREY); pdf.line(M, y, M + 220, y); pdf.line(M + W - 220, y, M + W, y);
+  pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text("Prepared by", M, y + 10); pdf.text("Client / consultant acknowledgement", M + W - 220, y + 10);
 }
 
 // ---------- MANPOWER (internal: admin and admin-approved staff only) ----------
