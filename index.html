@@ -95,7 +95,8 @@
      on their position in the file. Giving them a dedicated higher tier
      means they always land on top regardless of DOM order or which modal
      triggered them. */
-  .modal-overlay.modal-overlay-top{z-index:250;}
+  /* "top" pop-ups (rating, confirm, notes...) must sit above every panel, including the Job Overview quick panel (z-index 99999) */
+  .modal-overlay.modal-overlay-top{z-index:100000;}
   .modal{background:#fff;width:100%;max-width:520px;max-height:92vh;overflow-y:auto;border-radius:16px 16px 0 0;padding:18px;}
   @media(min-width:600px){ .modal-overlay{align-items:center;} .modal{border-radius:16px;} }
   .modal h2{font-size:16px;margin:0 44px 14px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;}
@@ -7294,6 +7295,20 @@ function prDlyDocId(date){ return `${prCurrentProjectId}__${date}`; }
 function prDlyLabel(date){ try{ return new Date(date + "T00:00:00").toLocaleDateString("en-GB", { weekday: "long", day: "2-digit", month: "short", year: "numeric" }); }catch(e){ return date; } }
 function prDlyIso(ts){ return (ts && typeof ts.toDate === "function") ? ts.toDate().toISOString().slice(0, 10) : ""; }
 
+// One project task as display parts: where (location / unit), what (task), who (staff), detail (what staff filled in).
+function prDlyTaskParts(t){
+  const cols = (typeof projectColumns !== "undefined" && Array.isArray(projectColumns)) ? projectColumns : [];
+  const val = c=> String(getProjectTaskValue(t, c) || "").trim();
+  const byKey = k=> cols.find(c=> c.key === k);
+  const known = new Set(["location", "unitNumber", "taskName", "staffName"]);
+  const where = ["location", "unitNumber"].map(byKey).filter(Boolean).map(val).filter(Boolean).join(" / ");
+  const what = byKey("taskName") ? val(byKey("taskName")) : "";
+  const who = byKey("staffName") ? val(byKey("staffName")) : "";
+  const detail = cols.filter(c=> c.filledBy === "staff" && !known.has(c.key)).map(val).filter(Boolean).join("; ");
+  const other = cols.filter(c=> c.filledBy !== "staff" && !known.has(c.key)).map(val).filter(Boolean).join(" \u00b7 ");
+  return { where: where || other || "Task", what: (where ? what : (what || "")), who, detail, other: where ? other : "" };
+}
+
 function prDlyBuild(date){
   const flat = prFlattenTree();
   const ord = new Map(flat.map((u, i)=> [u.unitPath, i])), labelOf = new Map(flat.map(u=> [u.unitPath, u.label]));
@@ -7316,9 +7331,21 @@ function prDlyBuild(date){
     logs.forEach(l=>{ if(l.photo && String(l.date || "") === date && photos.length < 8) photos.push({ unit: j.unitLabel || "", job: j.jobLabel || "", src: l.photo }); });
   });
   [completed, submitted, progress].forEach(a=> a.sort(byOrder));
-  const total = prJobs.length, done = prJobs.filter(j=> j.status === "done").length;
+  const myTasks = (typeof allProjectTasks !== "undefined" ? allProjectTasks : []).filter(t=> t.projectId === prCurrentProjectId);
+  const tTotal = myTasks.length, tDone = myTasks.filter(t=> t.status === "approved").length;
+  const total = prJobs.length + tTotal, done = prJobs.filter(j=> j.status === "done").length + tDone;
+  const tasks = { assigned: [], submitted: [], approved: [], rejected: [] };
+  myTasks.forEach(tk=>{
+    const parts = prDlyTaskParts(tk);
+    if(prDlyIso(tk.createdAt) === date) tasks.assigned.push(parts);
+    const subs = [tk.completedAt, tk.firstCompletedAt].concat(Array.isArray(tk.resubmissions) ? tk.resubmissions : []).map(prDlyIso);
+    if(subs.includes(date)) tasks.submitted.push(parts);
+    if(tk.status === "approved" && prDlyIso(tk.approvedAt) === date) tasks.approved.push(parts);
+    if(tk.status === "rejected" && prDlyIso(tk.rejectedAt) === date) tasks.rejected.push({ ...parts, note: String(tk.rejectionNote || "") });
+  });
   const tops = new Map();
   prJobs.forEach(j=>{ const k = String(j.unitLabel || "").split(" / ")[0] || "(no item)"; const o = tops.get(k) || { done: 0, total: 0 }; o.total++; if(j.status === "done") o.done++; tops.set(k, o); });
+  if(tTotal) tops.set("Project tasks", { done: tDone, total: tTotal });
   const remarksToday = [], importantOpen = [];
   prRemarks.forEach((r, p)=>{
     if(!r || !String(r.text || "").trim() || !labelOf.has(p)) return;
@@ -7328,7 +7355,7 @@ function prDlyBuild(date){
   remarksToday.sort(byOrder); importantOpen.sort(byOrder);
   const n = prDaily.get(date) || { weather: "", issues: "", plan: "" };
   return { date, project: prCurrentProjectName, completed, submitted, progress, photos, total, done, pct: total ? Math.round(done / total * 100) : 0,
-    tops: Array.from(tops.entries()), remarksToday, importantOpen, notes: n, manpower: prManpower.get(date) || null };
+    tops: Array.from(tops.entries()), remarksToday, importantOpen, notes: n, manpower: prManpower.get(date) || null, tasks };
 }
 
 function prDlyText(d, client){
@@ -7339,6 +7366,12 @@ function prDlyText(d, client){
   if(d.completed.length > 15) L.push(`- ... and ${d.completed.length - 15} more`);
   if(d.submitted.length) L.push(`Submitted for approval: ${d.submitted.length}`);
   L.push(`Progress saved on: ${d.progress.length} job(s)`);
+  const tk = d.tasks, tkN = tk.assigned.length + tk.submitted.length + tk.approved.length + tk.rejected.length;
+  if(tkN){
+    L.push("", `Project tasks: ${tk.assigned.length} assigned, ${tk.submitted.length} submitted, ${tk.approved.length} approved${tk.rejected.length ? ", " + tk.rejected.length + " rejected" : ""}`);
+    const line = (p, tag)=> `- ${[p.where, p.what].filter(Boolean).join(": ")}${p.detail ? " - " + p.detail : ""}${(!client && p.who) ? " (" + p.who + ")" : ""} [${tag}]`;
+    [["approved", "approved"], ["submitted", "submitted"], ["assigned", "assigned"], ["rejected", "rejected"]].forEach(([k, tag])=> tk[k].slice(0, 6).forEach(p=> L.push(line(p, tag))));
+  }
   L.push("", `Overall: ${d.pct}% (${d.done} of ${d.total} jobs done)`);
   if(!client && d.manpower) L.push(`Manpower today: ${d.manpower.total}`);
   const n = d.notes;
@@ -7383,11 +7416,16 @@ function renderPrDailyView(){
   }
   if(!full){ box.innerHTML = html + `<div class="hint">Your notes go into the project's daily report.</div>`; prDlyBind(box); return; }
   const d = prDlyBuild(prDlyDate), client = prDlyClient;
-  const ic = s=> s === "c" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;background:#1F7A5A;color:#fff;font-size:9px;align-items:center;justify-content:center;font-weight:700;flex-shrink:0;">&#10003;</span>`
+  const ic = s=> s === "a" ? `<span style="display:inline-block;width:14px;height:14px;border-radius:50%;border:2px solid #8A94A0;box-sizing:border-box;flex-shrink:0;"></span>`
+    : s === "r" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;border:2px solid #B91C1C;box-sizing:border-box;align-items:center;justify-content:center;color:#B91C1C;font-size:9px;font-weight:700;flex-shrink:0;">&times;</span>`
+    : s === "c" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;background:#1F7A5A;color:#fff;font-size:9px;align-items:center;justify-content:center;font-weight:700;flex-shrink:0;">&#10003;</span>`
     : s === "s" ? `<span style="display:inline-flex;width:14px;height:14px;border-radius:50%;border:2px solid #2F5D9E;box-sizing:border-box;align-items:center;justify-content:center;flex-shrink:0;"><span style="width:4px;height:4px;border-radius:50%;background:#2F5D9E;"></span></span>`
     : `<span style="display:inline-block;width:14px;height:14px;border-radius:50%;border:2px solid #B45309;box-sizing:border-box;background:linear-gradient(90deg,#B45309 50%,#fff 50%);flex-shrink:0;"></span>`;
   const row = (i, s, t)=> `<div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #e6eaee;font-size:12px;">${ic(s)}<div style="flex:1;min-width:0;"><b>${escapeHtml(String(i.unit).split(" / ").slice(-2).join(" / "))}</b> &middot; ${escapeHtml(i.job)}${(!client && i.staff) ? ` <span class="meta">(${escapeHtml(i.staff)})</span>` : ""}</div><span class="meta">${t}</span></div>`;
   const work = d.completed.map(i=> row(i, "c", "Completed")).join("") + d.submitted.map(i=> row(i, "s", "Awaiting approval")).join("") + d.progress.map(i=> row(i, "p", "Progress saved")).join("");
+  const tkd = d.tasks, trow = (p, s, tag, note)=> `<div style="display:flex;gap:8px;align-items:center;padding:5px 0;border-top:1px solid #e6eaee;font-size:12px;">${ic(s)}<div style="flex:1;min-width:0;"><b>${escapeHtml(p.where)}</b>${p.what ? " &middot; " + escapeHtml(p.what) : ""}${p.detail ? ` <span class="meta">- ${escapeHtml(p.detail)}</span>` : ""}${(!client && p.who) ? ` <span class="meta">(${escapeHtml(p.who)})</span>` : ""}${(!client && note) ? `<div class="meta" style="color:#b91c1c;">${escapeHtml(note)}</div>` : ""}</div><span class="meta">${tag}</span></div>`;
+  const taskHtml = (tkd.assigned.length + tkd.submitted.length + tkd.approved.length + tkd.rejected.length)
+    ? tkd.approved.map(p=> trow(p, "c", "Approved")).join("") + tkd.submitted.map(p=> trow(p, "s", "Submitted")).join("") + tkd.assigned.map(p=> trow(p, "a", "Assigned")).join("") + tkd.rejected.map(p=> trow(p, "r", "Rejected", p.note)).join("") : "";
   const tile = (v, l, c)=> `<div style="flex:1;min-width:84px;border:1px solid var(--border);border-top:4px solid ${c};border-radius:8px;padding:7px 9px;"><div style="font-size:19px;font-weight:700;">${v}</div><div class="meta">${l}</div></div>`;
   html += `<div style="display:flex;gap:10px;flex-wrap:wrap;align-items:center;margin-bottom:8px;">
       <label style="font-size:13px;cursor:pointer;"><input type="checkbox" id="prDlyClientChk" ${client ? "checked" : ""} /> Client copy <span class="meta">(hides manpower and staff names)</span></label>
@@ -7397,6 +7435,7 @@ function renderPrDailyView(){
       <div style="font-size:17px;font-weight:700;color:var(--navy);">${escapeHtml(d.project)}</div><div class="meta" style="margin-bottom:10px;">${escapeHtml(prDlyLabel(d.date))}</div>
       <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px;">${tile(d.completed.length, "Completed today", "#1F7A5A")}${tile(d.progress.length, "Progress saved", "#B45309")}${tile(d.done, "Done to date", "#123354")}${tile(d.pct + "%", "Project complete", "#6B7885")}</div>
       <div class="section-label" style="margin:6px 0 2px;">Work done today</div>${work || `<div class="hint" style="padding:6px 0;">Nothing was completed or saved on this date.</div>`}
+      ${taskHtml ? `<div class="section-label" style="margin:12px 0 2px;">Project tasks today</div>${taskHtml}` : ""}
       <div class="section-label" style="margin:12px 0 4px;">Progress to date</div>${d.tops.map(([k, o])=> `<div style="display:flex;gap:8px;align-items:center;font-size:12px;margin:4px 0;"><div style="width:35%;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(k)}</div><div style="flex:1;height:9px;background:#E6EAEE;border-radius:5px;"><div style="width:${o.total ? Math.round(o.done / o.total * 100) : 0}%;height:100%;background:#1F7A5A;border-radius:5px;"></div></div><span class="meta" style="width:78px;text-align:right;">${o.done}/${o.total}</span></div>`).join("")}
       ${(n.issues || d.remarksToday.length || d.importantOpen.length) ? `<div style="margin-top:12px;background:#fff4e5;border:1px solid #e0a458;border-left:5px solid #b45309;border-radius:8px;padding:8px 11px;font-size:12px;line-height:1.5;"><b style="color:#8a4a06;">Remarks and issues</b>${n.issues ? `<div>${escapeHtml(n.issues)}</div>` : ""}${d.remarksToday.map(r=> `<div>&bull; ${escapeHtml(String(r.label).split(" / ").slice(-2).join(" / "))}: ${escapeHtml(r.text)}</div>`).join("")}${d.importantOpen.filter(r=> !d.remarksToday.some(x=> x.path === r.path)).map(r=> `<div style="color:#b91c1c;">! ${escapeHtml(String(r.label).split(" / ").slice(-2).join(" / "))}: ${escapeHtml(r.text)}</div>`).join("")}</div>` : ""}
       ${n.plan ? `<div style="margin-top:8px;border:1px solid var(--border);border-radius:8px;padding:8px 11px;font-size:12px;"><b style="color:var(--navy);">Plan for tomorrow</b><div>${escapeHtml(n.plan)}</div></div>` : ""}
@@ -7454,7 +7493,9 @@ function prPdfDailyReport(pdf, d, o){
   function need(h){ if(y + h > 790){ pdf.addPage(); pageNo++; y = head(); } }
   function title(t){ need(26); pdf.setFont(undefined, "bold"); pdf.setFontSize(11); pdf.setTextColor(NAVY); pdf.text(t, M, y); y += 14; pdf.setTextColor(INK); }
   function sym(cx, cy, s){
-    if(s === "c"){ pdf.setFillColor("#1F7A5A"); pdf.circle(cx, cy, 4.3, "F"); pdf.setDrawColor("#FFFFFF"); pdf.setLineWidth(1.1); pdf.line(cx - 2.1, cy + 0.1, cx - 0.5, cy + 1.7); pdf.line(cx - 0.5, cy + 1.7, cx + 2.3, cy - 1.7); }
+    if(s === "a"){ pdf.setDrawColor("#8A94A0"); pdf.setLineWidth(0.9); pdf.circle(cx, cy, 3.8, "S"); }
+    else if(s === "r"){ pdf.setDrawColor("#B91C1C"); pdf.setLineWidth(1.1); pdf.circle(cx, cy, 3.8, "S"); pdf.line(cx - 1.7, cy - 1.7, cx + 1.7, cy + 1.7); pdf.line(cx - 1.7, cy + 1.7, cx + 1.7, cy - 1.7); }
+    else if(s === "c"){ pdf.setFillColor("#1F7A5A"); pdf.circle(cx, cy, 4.3, "F"); pdf.setDrawColor("#FFFFFF"); pdf.setLineWidth(1.1); pdf.line(cx - 2.1, cy + 0.1, cx - 0.5, cy + 1.7); pdf.line(cx - 0.5, cy + 1.7, cx + 2.3, cy - 1.7); }
     else if(s === "s"){ pdf.setDrawColor("#2F5D9E"); pdf.setLineWidth(1.1); pdf.circle(cx, cy, 3.8, "S"); pdf.setFillColor("#2F5D9E"); pdf.circle(cx, cy, 1.5, "F"); }
     else{
       const pts = []; for(let a = 90; a <= 270; a += 15){ const r = a * Math.PI / 180; pts.push([cx + 3.7 * Math.cos(r), cy - 3.7 * Math.sin(r)]); }
@@ -7478,6 +7519,16 @@ function prPdfDailyReport(pdf, d, o){
     pdf.setFont(undefined, "normal"); pdf.text(trunc(i.job + ((!o.client && i.staff) ? "  (" + i.staff + ")" : ""), 190), M + 256, y + 7);
     pdf.setTextColor(GREY); pdf.text(t, M + W, y + 7, { align: "right" }); pdf.setTextColor(INK); y += 16;
   });
+  const tkd = d.tasks, trows = [...tkd.approved.map(p=> [p, "c", "Approved"]), ...tkd.submitted.map(p=> [p, "s", "Submitted"]), ...tkd.assigned.map(p=> [p, "a", "Assigned"]), ...tkd.rejected.map(p=> [p, "r", "Rejected"])];
+  if(trows.length){
+    y += 10; title("Project tasks today");
+    trows.forEach(([p, s, tag])=>{
+      need(18); pdf.setDrawColor(LINE); pdf.line(M, y - 4, M + W, y - 4); sym(M + 6, y + 4, s);
+      pdf.setFont(undefined, "bold"); pdf.setFontSize(8.5); pdf.setTextColor(INK); pdf.text(trunc(p.where, 200), M + 18, y + 7);
+      pdf.setFont(undefined, "normal"); pdf.text(trunc([p.what, p.detail].filter(Boolean).join(" - ") + ((!o.client && p.who) ? "  (" + p.who + ")" : ""), 250), M + 226, y + 7);
+      pdf.setTextColor(GREY); pdf.text(tag, M + W, y + 7, { align: "right" }); pdf.setTextColor(INK); y += 16;
+    });
+  }
   y += 10; title("Progress to date");
   d.tops.slice(0, 14).forEach(([k, v])=>{
     need(18); const p = v.total ? v.done / v.total : 0;
@@ -7511,7 +7562,7 @@ function prPdfDailyReport(pdf, d, o){
       try{ pdf.addImage(pp.url, "JPEG", xx, y, pp.w * sc, pp.h * sc); }catch(e){} });
     y += 96;
   }
-  need(50); y = Math.max(y + 12, 760);
+  need(36); y = Math.max(y + 12, 776);
   pdf.setDrawColor(GREY); pdf.line(M, y, M + 220, y); pdf.line(M + W - 220, y, M + W, y);
   pdf.setFont(undefined, "normal"); pdf.setFontSize(8); pdf.setTextColor(GREY); pdf.text("Prepared by", M, y + 10); pdf.text("Client / consultant acknowledgement", M + W - 220, y + 10);
 }
